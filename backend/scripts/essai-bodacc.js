@@ -17,7 +17,7 @@ const arg = (n) => { const i = process.argv.indexOf(n); return i > 0 ? process.a
   // Progression : une ligne toutes les 100 annonces, et chaque entreprise du web dès qu'elle est trouvée.
   deps.surProgression = ({ jour, fait, total, web, trouve }) => {
     const j = new Date(jour).toLocaleDateString('fr-FR');
-    if (trouve) console.log(`  ${j} · ${fait}/${total} · WEB : ${trouve.nom || trouve.siren} (${trouve.ville || '?'}) · ${trouve.nature}${trouve.domaine ? ` · site ${trouve.domaine}, ${trouve.nb_clients} client(s)` : ' · site non trouvé'}`);
+    if (trouve) console.log(`  ${j} · ${fait}/${total} · WEB : ${trouve.nom || trouve.siren} (${trouve.ville || '?'}) · ${trouve.nature}${trouve.domaine ? ` · site ${trouve.domaine} (${trouve.identite_statut === 'confirme' ? 'SIREN lu sur le site' : trouve.identite_statut === 'rejete' ? 'HOMONYME : autre SIREN' : trouve.identite_statut === 'a_verifier' ? `À VÉRIFIER, confiance ${trouve.identite_confiance}/100` : 'déjà connu'}), ${trouve.nb_clients} client(s)` : ' · site non trouvé'}`);
     else console.log(`  ${j} · ${fait}/${total} annonce(s) vérifiée(s), ${web} du web`);
   };
   const jours = arg('--jours') ? Number(arg('--jours')) : null;

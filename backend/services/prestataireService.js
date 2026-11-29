@@ -66,6 +66,12 @@ async function assurerTables(q) {
     );`);
   await q.query('CREATE INDEX IF NOT EXISTS idx_prestataires_gravite ON prestataires (gravite DESC, verifie_le)');
   await q.query('ALTER TABLE prestataires ADD COLUMN IF NOT EXISTS echecs_site INTEGER DEFAULT 0');   // vérifications de suite en échec
+  // Identité d'un site trouvé par le nom au BODACC : confirme (SIREN lu sur le site) | a_verifier | rejete (autre SIREN).
+  await q.query(`ALTER TABLE prestataires ADD COLUMN IF NOT EXISTS identite_statut TEXT;
+    ALTER TABLE prestataires ADD COLUMN IF NOT EXISTS identite_confiance INTEGER;
+    ALTER TABLE prestataires ADD COLUMN IF NOT EXISTS identite JSONB;
+    ALTER TABLE prestataires ADD COLUMN IF NOT EXISTS identite_indices TEXT;
+    ALTER TABLE prestataires ADD COLUMN IF NOT EXISTS portefeuille_le TIMESTAMPTZ;`);
 }
 
 // ---------- inventaire : les prestataires crédités dans les crawls et les fiches ----------
@@ -97,15 +103,37 @@ const SQL_CLIENTS_BASE = `
     FROM leads l LEFT JOIN crawl_results r ON r.id = l.crawl_result_id
    WHERE ${NORM('l.prestataire')} = $1`;
 const SQL_CLIENTS = `SELECT c.*, EXISTS (SELECT 1 FROM email_optout o WHERE o.email = LOWER(c.email)) AS desinscrit FROM (${SQL_CLIENTS_BASE}) c ORDER BY c.lead_id NULLS LAST`;
+// Comment chaque client a été trouvé : page de références de l'agence, ou crédit en retour (sur son site : relevé par
+// le crawl, ou vérifié à la lecture du portefeuille), avec la preuve.
+function trouvePar(r) {
+  if (r.prestataire_source === 'références du prestataire') return { trouve_par: 'page_references', preuve: r.prestataire_preuve_url || null };
+  if (r.prestataire_source === 'crédit en retour') return { trouve_par: 'credit_en_retour', preuve: r.prestataire_preuve || null, preuve_url: r.prestataire_preuve_url || null };
+  if (r.result_id) return { trouve_par: 'credit_en_retour', preuve: 'crédit en pied de page relevé par le crawl' };
+  return { trouve_par: 'fiche_prospect', preuve: 'prestataire noté sur la fiche' };
+}
 async function clients(db, domaine) {
   const { rows } = await db.pool.query(SQL_CLIENTS, [hote(domaine)]);
   const vus = new Set();
-  const { horsPortefeuille } = require('./prestatairesBodacc');   // institutions et plateformes : jamais des clients
-  return rows.filter((r) => { const k = String(r.domain || '').toLowerCase().replace(/^www\./, ''); if (vus.has(k) || horsPortefeuille(k)) return false; vus.add(k); return true; });
+  const B = require('./prestatairesBodacc');   // grands domaines, institutions et plateformes : jamais des clients
+  const garde = rows.filter((r) => { const k = String(r.domain || '').toLowerCase().replace(/^www\./, ''); if (vus.has(k) || B.horsPortefeuille(k)) return false; vus.add(k); return true; });
+  const ids = garde.map((r) => r.result_id).filter(Boolean);
+  await B.assurerTables(db.pool).catch(() => {});
+  const src = ids.length ? new Map((await db.pool.query('SELECT id, prestataire_source, prestataire_preuve_url, prestataire_preuve FROM crawl_results WHERE id = ANY($1::int[])', [ids]).catch(() => ({ rows: [] }))).rows.map((r) => [r.id, r])) : new Map();
+  return garde.map((r) => ({ ...r, ...trouvePar({ ...r, ...(src.get(r.result_id) || {}) }) }));
+}
+// Identité du prestataire telle qu'exposée : confirme (SIREN lu sur son site), a_verifier, rejete (homonyme).
+function identite(p) {
+  const d = p.identite || {};
+  if (p.siren_source === 'mentions légales du site') return { statut: 'confirme', confiance: 100, siren_lu: p.siren || undefined, page: d.siren_page || undefined, source: p.siren_source };
+  if (p.identite_statut) return { statut: p.identite_statut, confiance: p.identite_confiance, siren_lu: d.siren_lu || undefined, autres_siren: (d.autres_siren || []).length ? d.autres_siren : undefined, indices: d.indices || [], source: p.siren_source || undefined, detail: p.identite_indices || undefined };
+  if (p.statut === 'homonyme') return { statut: 'rejete', confiance: 0, source: p.siren_source || undefined, detail: p.identite_indices || undefined };
+  return { statut: 'a_verifier', confiance: null, source: p.siren_source || undefined, detail: p.siren ? 'SIREN non lu sur le site du prestataire' : 'SIREN introuvable' };
 }
 // Pourquoi un prestataire est « à vérifier » : activité probablement reprise (fermé au registre, site à jour).
 function motif(p) {
+  if (p.identite_statut === 'rejete') return 'homonyme : un autre SIREN figure sur ce site';
   if (p.statut === 'homonyme') return 'homonyme probable : site trouvé par le nom sans indices suffisants';
+  if (p.identite_statut === 'a_verifier') return `site trouvé par le nom, SIREN absent du site (confiance ${p.identite_confiance}/100)`;
   if (p.statut !== 'a_verifier') return null;
   const c = (p.preuves || []).find((x) => x && x.type === 'contradiction');
   if (!c) return p.verifie_le ? null : 'pas encore vérifié';
@@ -204,11 +232,15 @@ async function verifier(db, { domaines = null, limite = 200, pas_depuis: depuis 
     // SIREN : lu dans les mentions légales du site du prestataire, sinon rapprochement SÛR par le nom.
     let siren = p.siren, source = p.siren_source, nom = p.nom, entreprise = null;
     const sirenSite = row && sirene.sirenValide(row.siren_site) ? String(row.siren_site) : null;
-    // Homonyme probable (site trouvé par le nom, indices insuffisants) : il le reste, sauf si son site porte
-    // désormais le SIREN de l'annonce (identité certaine).
-    if (p.statut === 'homonyme' && !(sirenSite && sirenSite === p.siren)) {
-      await db.pool.query('UPDATE prestataires SET verifie_le = $2 WHERE domaine = $1', [p.domaine, maintenant]);
-      resultats.push({ domaine: p.domaine, statut: 'homonyme', gravite: 0, avant: p.statut, nom: p.nom || null, preuve: null, siren: p.siren || null });
+    // Site trouvé par le nom, non confirmé (à vérifier, ou homonyme) : il le reste, sauf si son site porte désormais
+    // le SIREN de l'annonce (identité certaine : portefeuille à lire) ; un autre SIREN lu en fait un homonyme.
+    const nonConfirme = p.statut === 'homonyme' || ['a_verifier', 'rejete'].includes(p.identite_statut);
+    if (nonConfirme && sirenSite && sirenSite === p.siren) {
+      await db.pool.query("UPDATE prestataires SET identite_statut = 'confirme', identite_confiance = 100, identite_indices = 'SIREN lu sur le site', portefeuille_le = NULL WHERE domaine = $1", [p.domaine]);
+    } else if (nonConfirme) {
+      const rejete = p.identite_statut === 'rejete' || (sirenSite && sirenSite !== p.siren);
+      await db.pool.query(`UPDATE prestataires SET verifie_le = $2${rejete ? ", statut = 'homonyme', identite_statut = 'rejete', identite_confiance = 0" : ''} WHERE domaine = $1`, [p.domaine, maintenant]);
+      resultats.push({ domaine: p.domaine, statut: rejete ? 'homonyme' : p.statut, gravite: 0, avant: p.statut, nom: p.nom || null, preuve: null, siren: p.siren || null });
       if (surAvancee) surAvancee(resultats[resultats.length - 1], resultats.length, liste.length);
       continue;
     }
@@ -262,7 +294,8 @@ async function verifier(db, { domaines = null, limite = 200, pas_depuis: depuis 
 }
 
 // ---------- lecture ----------
-async function lister(db, { gravite_min = 1, statut = null, avec_ignores = false, limite = 200 } = {}) {
+async function lister(db, { gravite_min = null, statut = null, avec_ignores = false, limite = 200 } = {}) {
+  if (gravite_min === null || gravite_min === undefined) gravite_min = statut ? 0 : 1;   // un statut demandé : tous ses prestataires
   await assurerTables(db.pool);
   const { rows } = await db.pool.query(
     `SELECT p.*, (SELECT COUNT(DISTINCT LOWER(REGEXP_REPLACE(c.domain, '^www\\.', '')))::int FROM (${SQL_CLIENTS_BASE.replace(/\$1/g, 'p.domaine')}) c) AS nb_clients
@@ -271,12 +304,12 @@ async function lister(db, { gravite_min = 1, statut = null, avec_ignores = false
       ORDER BY p.gravite DESC, nb_clients DESC, p.domaine LIMIT $4`,
     [Number(gravite_min) || 0, statut, !!avec_ignores, Math.min(500, Number(limite) || 200)]);
   const totaux = (await db.pool.query(`SELECT statut, COUNT(*)::int AS n FROM prestataires WHERE ignore_le IS NULL GROUP BY statut`)).rows;
-  return { prestataires: rows.map((p) => ({ ...p, motif: motif(p) || undefined })), totaux: Object.fromEntries(totaux.map((t) => [t.statut, t.n])) };
+  return { prestataires: rows.map((p) => ({ ...p, motif: motif(p) || undefined, identite: identite(p) })), totaux: Object.fromEntries(totaux.map((t) => [t.statut, t.n])) };
 }
 async function detail(db, domaine) {
   const p = (await db.pool.query('SELECT * FROM prestataires WHERE domaine = $1', [hote(domaine)])).rows[0];
   if (!p) throw err(404, `prestataire ${domaine} inconnu`);
-  return { ...p, motif: motif(p) || undefined, clients: await clients(db, p.domaine) };
+  return { ...p, motif: motif(p) || undefined, identite: identite(p), clients: await clients(db, p.domaine) };
 }
 
 // Le signal à joindre à un site client pour l'email par la preuve : niveaux 2 et 3 seulement (faits datés), et
@@ -384,4 +417,4 @@ function start(db) {
   cron.schedule('7 6 * * 1', () => lancer(db), { timezone: 'Europe/Paris' });
 }
 
-module.exports = { motif, assurerTables, inventaire, verifier, lister, detail, clients, signalPourSite, promouvoir, versCampagne, ficheDuPrestataire, ignorer, lancer, etat, start, preuveBodacc, signauxSite, conclure, annoncesBodacc, estExclu, PRESTATAIRES_EXCLUS };
+module.exports = { motif, identite, trouvePar, assurerTables, inventaire, verifier, lister, detail, clients, signalPourSite, promouvoir, versCampagne, ficheDuPrestataire, ignorer, lancer, etat, start, preuveBodacc, signauxSite, conclure, annoncesBodacc, estExclu, PRESTATAIRES_EXCLUS };

@@ -1,7 +1,8 @@
 /* Signal « prestataire en difficulté ou disparu » : compteur et indices restants.
      node scripts/etat-prestataires.js              lecture seule
      node scripts/etat-prestataires.js --verifier   vérification complète d'abord (comme « Vérifier maintenant »)
-     node scripts/etat-prestataires.js --identites  contrôle des identités « trouvées par le nom » et des faux clients
+     node scripts/etat-prestataires.js --identites  contrôle des identités « trouvées par le nom » (SIREN lu sur le site),
+                                                    faux clients détachés, anciens portefeuilles relus
      node scripts/etat-prestataires.js --voir guiltek.fr,mooood.fr   détail de quelques prestataires (statut, citable, clients)
    N'affiche aucun accès. */
 require('dotenv').config();
@@ -15,17 +16,21 @@ const fmt = (d) => (d ? new Date(d).toLocaleDateString('fr-FR') : '');
 const arg = (n) => { const i = process.argv.indexOf(n); return i > 0 ? process.argv[i + 1] : null; };
 (async () => {
   if (process.argv.includes('--identites')) {
-    const r = await require('../services/prestatairesBodacc').controlerIdentites(db);
-    console.log(`Identités contrôlées : ${r.controles.length}`);
-    for (const c of r.controles) console.log(`  ${c.domaine} : ${c.retenu ? 'retenu' : 'HOMONYME PROBABLE'} (${c.indices.length ? c.indices.join(', ') : 'aucun indice'})`);
-    console.log(`Faux clients (institutions, plateformes) détachés : ${r.faux_clients_detaches}\n`);
+    const B = require('../services/prestatairesBodacc');
+    const r = await B.controlerIdentites(db, {}, { limite: 500, portefeuilles: 100 });
+    console.log(`Identités contrôlées : ${r.controles.length} (${r.confirmes.length} confirmée(s), ${r.a_verifier.length} à vérifier, ${r.homonymes.length} homonyme(s))`);
+    for (const c of r.controles) console.log(`  ${c.domaine} : ${{ confirme: 'CONFIRMÉ (SIREN lu sur le site)', a_verifier: `À VÉRIFIER (SIREN absent, confiance ${c.confiance}/100)`, rejete: 'HOMONYME (autre SIREN lu)' }[c.statut]}${c.indices.length ? ` · ${c.indices.join(', ')}` : ''}`);
+    console.log(`Faux clients (grands domaines, institutions, plateformes) détachés : ${r.faux_clients_detaches}`);
+    console.log(`Portefeuilles relus avec les nouvelles règles : ${r.portefeuilles_revus.length}`);
+    for (const p of r.portefeuilles_revus) console.log(`  ${p.domaine} : ${p.erreur || `${p.retenus.length} client(s) retenu(s), ${p.detaches} détaché(s)${p.ecartes.length ? ` · écartés : ${p.ecartes.slice(0, 12).map((e) => `${e.domaine} (${e.raison})`).join(', ')}` : ''}`}`);
+    console.log('');
   }
   if (arg('--voir')) {
     for (const d of arg('--voir').split(',').map((x) => x.trim()).filter(Boolean)) {
       try {
         const p = await P.detail(db, d);
-        console.log(`${p.domaine} · ${p.statut}${p.motif ? ` (${p.motif})` : ''} · gravité ${p.gravite} · identité ${p.siren_source || '?'} · citable ${p.siren_source === 'mentions légales du site' && p.gravite >= 2 ? 'oui' : 'non'} · ${p.clients.length} site(s) client(s)`);
-        console.log(`    ${p.clients.map((c) => c.domain).join(', ')}`);
+        console.log(`${p.domaine} · ${p.statut}${p.motif ? ` (${p.motif})` : ''} · gravité ${p.gravite} · identité ${p.identite.statut}${p.identite.confiance !== null && p.identite.confiance !== undefined ? ` (${p.identite.confiance}/100)` : ''} · citable ${p.identite.statut === 'confirme' && p.gravite >= 2 ? 'oui' : 'non'} · ${p.clients.length} site(s) client(s)`);
+        for (const c of p.clients) console.log(`    ${c.domain} : ${c.trouve_par}${c.preuve ? ` (${c.preuve})` : ''}`);
       } catch (e) { console.log(`${d} : ${e.message}`); }
     }
     console.log('');

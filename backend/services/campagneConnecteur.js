@@ -180,19 +180,36 @@ async function boiteReception(db, { action = 'lister', message = null, decision 
 
 // Signal « prestataire en difficulté ou disparu » : lire, et préparer (prospects, campagne). Jamais d'envoi.
 const P = () => require('./prestataireService');
-async function prestataires(db, { domaine = null, gravite_min = 1, statut = null } = {}) {
+// Client d'un prestataire tel qu'exposé : comment il a été trouvé (page de références, crédit en retour) et la preuve.
+const clientExpose = (c) => ({ domaine: c.domain, trouve_par: c.trouve_par, preuve: c.preuve || undefined, preuve_url: c.preuve_url || undefined, plateforme: c.platform || undefined, email: c.email || undefined, desinscrit: c.desinscrit || undefined, fiche: c.lead_id || undefined, relation: c.lead_id ? c.relation_status : undefined });
+async function prestataires(db, { domaine = null, gravite_min = null, statut = null } = {}) {
   if (domaine) {
     const d = await P().detail(db, domaine);
-    return { ...d, citable_dans_un_email: d.siren_source === 'mentions légales du site' && d.gravite >= 2, clients: d.clients.slice(0, 200) };
+    const { identite_confiance, identite_statut, ...reste } = d;
+    return { ...reste, citable_dans_un_email: d.identite.statut === 'confirme' && d.gravite >= 2, sites_clients: d.clients.length, clients: d.clients.slice(0, 200).map(clientExpose) };
   }
   const l = await P().lister(db, { gravite_min, statut });
-  return { totaux: l.totaux, note: 'homonymes probables (site trouvé par le nom sans indices suffisants) : hors liste par défaut, gravite_min=0 pour les voir', prestataires: l.prestataires.map((p) => ({ domaine: p.domaine, nom: p.nom || undefined, siren: p.siren || undefined, identite: p.siren_source || undefined, identite_indices: p.identite_indices || undefined, statut: p.statut, motif: p.motif || undefined, gravite: p.gravite, citable_dans_un_email: p.siren_source === 'mentions légales du site' && p.gravite >= 2, preuve: (p.preuves || [])[0], sites_clients: p.nb_clients, verifie_le: p.verifie_le })) };
+  return {
+    totaux: l.totaux,
+    note: 'identite.statut : confirme (SIREN lu sur le site du prestataire), a_verifier (site trouvé par le nom, SIREN absent : confiance 0-70, jamais confirmé par le nom seul), rejete (autre SIREN lu : homonyme). a_verifier et rejete : hors liste par défaut (gravite_min=0 ou statut pour les voir), jamais de portefeuille. sites_clients : clients retenus seulement (page de références ou crédit en retour).',
+    prestataires: l.prestataires.map((p) => ({ domaine: p.domaine, nom: p.nom || undefined, siren: p.siren || undefined, identite: p.identite, statut: p.statut, motif: p.motif || undefined, gravite: p.gravite, citable_dans_un_email: p.identite.statut === 'confirme' && p.gravite >= 2, preuve: (p.preuves || [])[0], sites_clients: p.nb_clients, verifie_le: p.verifie_le })),
+  };
 }
 const prestataireProspects = (db, { domaine }) => P().promouvoir(db, domaine);
 // Agences et prestataires web repérés directement au BODACC, avec leur site et leurs clients retrouvés.
 async function agencesBodacc(db, { statut = null, limite = 50 } = {}) {
   const r = await require('./prestatairesBodacc').lister(db, { statut, limite });
-  return { derniers_jours: r.derniers_jours, agences: r.agences.map((a) => ({ siren: a.siren, nom: a.nom, ville: a.ville, code_postal: a.code_postal, activite: a.naf_libelle, dirigeant: a.dirigeant || undefined, evenement: a.nature, famille: a.famille, bodacc_du: a.date_parution, tribunal: a.tribunal, liquidateur: a.liquidateur || undefined, annonce: a.url, site: a.domaine || undefined, site_trouve_par: a.domaine_source || undefined, sites_clients: a.nb_clients, suite: a.domaine ? 'lister_prestataires_signal avec ce domaine pour les sites clients, puis prospects_depuis_prestataire' : undefined })) };
+  const idt = (a) => {
+    if (!a.domaine) return undefined;
+    const d = a.identite || {};
+    const statut = a.identite_statut || (/^SIREN lu sur le site/.test(a.domaine_source || '') ? 'confirme' : a.statut === 'homonyme' ? 'rejete' : 'a_verifier');
+    return { statut, confiance: a.identite_confiance ?? (statut === 'confirme' ? 100 : statut === 'rejete' ? 0 : null), siren_lu: d.siren_lu || (statut === 'confirme' ? a.siren : undefined), page: d.siren_page || undefined, autres_siren: (d.autres_siren || []).length ? d.autres_siren : undefined, indices: d.indices && d.indices.length ? d.indices : undefined };
+  };
+  return {
+    derniers_jours: r.derniers_jours,
+    note: 'identite.statut : confirme (SIREN de l\'annonce lu sur le site), a_verifier (site trouvé par le nom, SIREN absent : confiance 0-70, clients non recherchés), rejete (autre SIREN lu sur le site : homonyme). sites_clients : clients retenus seulement.',
+    agences: r.agences.map((a) => { const i = idt(a); return { siren: a.siren, nom: a.nom, ville: a.ville, code_postal: a.code_postal, activite: a.naf_libelle, dirigeant: a.dirigeant || undefined, evenement: a.nature, famille: a.famille, bodacc_du: a.date_parution, tribunal: a.tribunal, liquidateur: a.liquidateur || undefined, annonce: a.url, statut: a.statut, site: a.domaine || undefined, site_trouve_par: a.domaine_source || undefined, identite: i, sites_clients: a.nb_clients, suite: i && i.statut === 'confirme' ? 'lister_prestataires_signal avec ce domaine pour les sites clients, puis prospects_depuis_prestataire' : i ? 'site non confirmé : vérifier à la main avant tout usage' : undefined }; }),
+  };
 }
 const prestataireCampagne = (db, { domaine, id: cid }) => P().versCampagne(db, domaine, id(cid));
 // Revérifier un prestataire maintenant (BODACC, SIRENE, son site) ; renvoie le nouveau statut et ses preuves.

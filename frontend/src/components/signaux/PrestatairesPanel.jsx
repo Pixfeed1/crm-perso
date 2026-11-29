@@ -12,7 +12,7 @@ const NIVEAUX = {
   abandon: { label: 'Site à l\'abandon (indice)', cls: 'bg-neutral-bg text-neutral-text' },
   actif: { label: 'Rien à signaler', cls: 'bg-success-bg text-success-text' },
   a_verifier: { label: 'Pas encore vérifié', cls: 'bg-neutral-bg text-neutral-text' },
-  homonyme: { label: 'Homonyme probable', cls: 'bg-neutral-bg text-neutral-text' },
+  homonyme: { label: 'Homonyme', cls: 'bg-neutral-bg text-neutral-text' },
 };
 const fmt = (d) => (d ? new Date(d).toLocaleDateString('fr-FR') : '');
 const bouton = 'px-2.5 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 disabled:opacity-50';
@@ -70,11 +70,12 @@ function Ligne({ p, campagnes, onChange }) {
           {detail && (
             <div className="max-h-56 overflow-y-auto rounded-lg border border-border">
               <table className="w-full text-xs">
-                <thead><tr className="text-left text-text-muted border-b border-border"><th className="px-2 py-1">Site client</th><th className="px-2 py-1">Plateforme</th><th className="px-2 py-1">Email</th><th className="px-2 py-1">Fiche</th></tr></thead>
+                <thead><tr className="text-left text-text-muted border-b border-border"><th className="px-2 py-1">Site client</th><th className="px-2 py-1">Trouvé par</th><th className="px-2 py-1">Plateforme</th><th className="px-2 py-1">Email</th><th className="px-2 py-1">Fiche</th></tr></thead>
                 <tbody>
                   {detail.clients.map((c) => (
                     <tr key={`${c.result_id}-${c.domain}`} className="border-b border-border/50">
                       <td className="px-2 py-1 text-text-primary">{c.domain}</td>
+                      <td className="px-2 py-1 text-text-secondary" title={c.preuve || ''}>{c.trouve_par === 'page_references' ? 'page références' : c.trouve_par === 'credit_en_retour' ? 'crédit en retour' : 'fiche'}</td>
                       <td className="px-2 py-1 text-text-secondary">{c.platform || '-'}</td>
                       <td className="px-2 py-1 text-text-secondary">{c.email || '-'}{c.desinscrit ? ' (désinscrit)' : ''}</td>
                       <td className="px-2 py-1 text-text-secondary">{c.lead_id ? `#${c.lead_id} ${c.relation_status || ''}` : '-'}</td>
@@ -131,7 +132,9 @@ function AgencesBodacc() {
             BODACC du {fmt(a.date_parution)}{a.tribunal ? ` · ${a.tribunal}` : ''}{a.liquidateur ? ` · ${a.liquidateur}` : ''}
             {a.url && <a href={a.url} target="_blank" rel="noreferrer" className="ml-2 text-accent inline-flex items-center gap-1">annonce <FiExternalLink size={11} /></a>}
           </div>
-          <div className="text-xs text-text-muted mt-0.5">{a.domaine ? `Site ${a.domaine} (${a.domaine_source}) · ${a.nb_clients} site(s) client(s) retrouvé(s) : voir la liste ci-dessous` : 'Site non trouvé d\'après son nom'}</div>
+          <div className="text-xs text-text-muted mt-0.5">{!a.domaine ? 'Site non trouvé d\'après son nom'
+            : a.identite_statut && a.identite_statut !== 'confirme' ? `Site ${a.domaine} à vérifier : ${a.identite_statut === 'rejete' ? 'un autre SIREN figure sur ce site (homonyme)' : `SIREN absent du site, confiance ${a.identite_confiance}/100`} · clients non recherchés`
+              : `Site ${a.domaine} (SIREN lu sur le site) · ${a.nb_clients} site(s) client(s) retenu(s) : voir la liste ci-dessous`}</div>
         </div>
       ))}
     </div>

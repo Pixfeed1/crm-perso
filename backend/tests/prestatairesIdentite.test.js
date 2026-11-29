@@ -1,6 +1,7 @@
 // Prestataires en difficulté : homonymes et faux clients (non-régression sur les cas du passage du 23/11).
-// Identité certaine (SIREN dans les mentions légales) inchangée ; site trouvé par le nom retenu seulement avec deux
-// indices concordants, jamais citable ; institutions et plateformes jamais clientes ; « activité probablement reprise ».
+// Identité certaine (SIREN dans les mentions légales) inchangée ; site trouvé par le nom jamais confirmé sans son
+// SIREN (« a_verifier », hors liste, jamais citable) ; institutions et plateformes jamais clientes ;
+// « activité probablement reprise ».
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { hasDb, withSchema } = require('./helpers/db');
@@ -62,19 +63,20 @@ test('homonymes et faux clients : non-régression sur les cas du 23/11', { skip:
     await ajouter('tumangesou.fr', 'a_verifier', 1, 'mentions légales du site', '800000007', [{ source: 'vérification du site', type: 'contradiction', niveau: 1, copyright: annee, nature: `fermé au registre, mais son site est à jour (copyright ${annee}) : activité probablement reprise` }, { source: 'SIRENE', type: 'cessee', niveau: 2, nature: 'entreprise cessée dans le répertoire SIRENE' }]);
 
     const r = await B.controlerIdentites(db, { page: async (u) => PAGES[u] || '' });
-    assert.deepEqual(r.homonymes.sort(), ['aelys.com', 'nobins.com', 'thomasnavarro.com']);
-    assert.deepEqual(r.controles.find((c) => c.domaine === 'studio-lumiere.fr').indices, ['site en français', 'domaine .fr', 'code postal du siège (95000)', 'raison sociale exacte sur le site']);
+    assert.deepEqual([r.homonymes, r.confirmes, r.a_verifier.sort()], [[], [], ['aelys.com', 'nobins.com', 'studio-lumiere.fr', 'thomasnavarro.com']]);
+    const sc = r.controles.find((c) => c.domaine === 'studio-lumiere.fr');
+    assert.deepEqual([sc.statut, sc.confiance, sc.indices], ['a_verifier', 70, ['code postal de l\'annonce (95000)', 'domaine .fr', 'site en français', 'raison sociale exacte', 'page de mentions légales ou CGV']]);
     assert.equal(r.faux_clients_detaches, 2);
 
-    // 1. Les trois homonymes sortent de la liste par défaut ; raison dans les preuves ; références détachées.
+    // 1. Les trois homonymes sortent de la liste par défaut (à vérifier) ; raison dans les preuves ; références détachées.
     const l = await P.lister(db);
     const dans = l.prestataires.map((p) => p.domaine);
     for (const d of ['thomasnavarro.com', 'nobins.com', 'aelys.com']) assert.ok(!dans.includes(d), `${d} hors liste`);
     const tn = await P.detail(db, 'thomasnavarro.com');
-    assert.deepEqual([tn.statut, tn.gravite, tn.clients.length], ['homonyme', 0, 0]);
-    assert.match(tn.preuves[0].nature, /^homonyme probable : site trouvé par le nom, 1 indice\(s\) sur 4 : raison sociale exacte sur le site$/);
-    assert.equal(l.totaux.homonyme, 3);
-    assert.equal((await pool.query("SELECT statut FROM prestataires_bodacc WHERE siren = '800000004'")).rows[0].statut, 'homonyme');
+    assert.deepEqual([tn.statut, tn.identite.statut, tn.gravite, tn.clients.length], ['a_verifier', 'a_verifier', 0, 0]);
+    assert.match(tn.preuves[0].nature, /^rattachement à vérifier : SIREN absent du site, confiance 10\/100 : raison sociale exacte$/);
+    assert.equal(l.totaux.a_verifier, 5);
+    assert.equal((await pool.query("SELECT statut FROM prestataires_bodacc WHERE siren = '800000004'")).rows[0].statut, 'a_verifier');
 
     // 2. Guiltek inchangé : procédure, citable, 16 sites.
     const C = require('../services/campagneConnecteur');
@@ -83,10 +85,10 @@ test('homonymes et faux clients : non-régression sur les cas du 23/11', { skip:
     assert.equal(l.prestataires.find((p) => p.domaine === 'guiltek.fr').nb_clients, 16);
     assert.ok(await P.signalPourSite(db, 'guiltek.fr'));
 
-    // 3. Trouvé par le nom, retenu : jamais citable, même avec une annonce de niveau 2.
+    // 3. Trouvé par le nom, tous les indices concordants mais sans SIREN : à vérifier, jamais citable.
     const sl = await C.prestataires(db, { domaine: 'studio-lumiere.fr' });
-    assert.deepEqual([sl.statut, sl.citable_dans_un_email], ['ferme', false]);
-    assert.match(sl.identite_indices, /4 indice\(s\) sur 4/);
+    assert.deepEqual([sl.statut, sl.identite.statut, sl.identite.confiance, sl.citable_dans_un_email], ['a_verifier', 'a_verifier', 70, false]);
+    assert.match(sl.identite_indices, /^SIREN absent du site, confiance 70\/100/);
     assert.equal(await P.signalPourSite(db, 'studio-lumiere.fr'), null);
 
     // 4. mooood.fr ne compte plus sortlist.fr ni trustindex.io (crawl et fiche prospect détachés).
@@ -100,14 +102,14 @@ test('homonymes et faux clients : non-régression sur les cas du 23/11', { skip:
     assert.deepEqual([tm.statut, tm.motif], ['a_verifier', 'activité probablement reprise']);
     assert.equal((await C.prestataires(db, {})).prestataires.find((p) => p.domaine === 'tumangesou.fr').motif, 'activité probablement reprise');
 
-    // Vérification du lundi : un homonyme le reste ; deuxième contrôle : rien de plus.
+    // Vérification du lundi : un site à vérifier le reste ; deuxième contrôle : rien de plus.
     const v = await P.verifier(db, { domaines: ['nobins.com'] }, { pause: 0, detect: async (x) => x.map((d) => ({ domain: d, http_status: 200, title: 'Nobins' })), parSiren: async () => ({ found: true, etat: 'C' }), bodacc: async () => [] });
-    assert.equal(v.resultats[0].statut, 'homonyme');
-    assert.equal((await P.detail(db, 'nobins.com')).statut, 'homonyme');
+    assert.deepEqual([v.resultats[0].statut, v.resultats[0].gravite], ['a_verifier', 0]);
+    assert.equal((await P.detail(db, 'nobins.com')).statut, 'a_verifier');
     const r2 = await B.controlerIdentites(db, { page: async (u) => PAGES[u] || '' });
     assert.deepEqual([r2.controles.length, r2.faux_clients_detaches], [0, 0]);
 
-    // Nouvelle annonce : site trouvé par le nom sans indices → homonyme d'emblée, aucune référence lue, pas de mail.
+    // Nouvelle annonce : site trouvé par le nom sans SIREN → à vérifier d'emblée, aucune référence lue ; le mail le dit.
     const pagesLues = [];
     const mails = [];
     const res = await B.relever(db, {
@@ -116,10 +118,11 @@ test('homonymes et faux clients : non-régression sur les cas du 23/11', { skip:
       parSiren: async (s) => ({ found: true, siren: s, naf: '62.01Z', raison_sociale: 'GALAXIE WEB', ville: 'Lille', code_postal: '59000' }),
       detect: async (x) => x.map((d) => (d === 'galaxieweb.com' ? { domain: d, http_status: '200', title: 'Galaxie Web Studio' } : { domain: d, http_status: '0' })),
       page: async (u) => { pagesLues.push(u); return u === 'https://galaxieweb.com/' ? '<html lang="en"><p>Galaxie Web is a design studio in Montreal, Canada.</p><a href="/portfolio">Portfolio</a></html>' : ''; },
-      mail: async (s, t) => { mails.push(s); },
+      mail: async (s, t) => { mails.push(t); },
     }, { jours: 1 });
-    assert.equal((await P.detail(db, 'galaxieweb.com')).statut, 'homonyme');
-    assert.ok(!pagesLues.some((u) => /portfolio/.test(u)), 'références jamais lues pour un homonyme');
-    assert.deepEqual([res.nouveaux.length, mails.length], [0, 0]);
+    assert.equal((await P.detail(db, 'galaxieweb.com')).statut, 'a_verifier');
+    assert.ok(!pagesLues.some((u) => /portfolio/.test(u)), 'références jamais lues pour un site non confirmé');
+    assert.deepEqual([res.nouveaux.length, mails.length], [1, 1]);
+    assert.match(mails[0], /GALAXIE WEB[\s\S]*Site non confirmé : galaxieweb\.com \(SIREN absent du site, confiance \d+\/100\) · clients non recherchés/);
   });
 });
