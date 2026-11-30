@@ -178,6 +178,7 @@
     if (m.id) { etat.vus[m.id] = true; if (m.id > etat.dernier) etat.dernier = m.id; }
     var d = bulle(m.auteur === 'visiteur' ? 'me' : 'them', m.auteur === 'visiteur' ? 'Vous' : 'PixFeed', m.texte);
     ui.corps.appendChild(d); defiler();
+    if (m.auto) ui.derniereAuto = d;   // la demande d'email : le champ s'y raccroche au retour du visiteur
     return d;
   }
   function formulaireContact(dans) {
@@ -246,7 +247,8 @@
       etat.visiteur = r.visiteur_id; stock.setItem(CLE, r.visiteur_id);
       (r.messages || []).forEach(function (m) { afficher(m); if (m.auteur === 'visiteur') etat.aEcrit = true; });
       etat.contactConnu = !!(r.conversation && r.conversation.contact_connu);
-      if (r.conversation) { tempsReel(); if (etat.aEcrit && !etat.contactConnu) formulaireContact(); }
+      // Email pas encore laissé : le champ revient sous la demande déjà affichée (jamais une seconde demande).
+      if (r.conversation) { tempsReel(); if (etat.aEcrit && !etat.contactConnu) formulaireContact(ui.derniereAuto || null); }
       return r;
     });
   }

@@ -92,6 +92,7 @@ test('parcours : premier message, demande de contact, fiche prospect, réponse, 
     const jeton = new URL(/https:\/\/\S+/.exec(mails[0].text)[0]).searchParams.get('pfc');
     const re = await C.ouvrir(db, { reprise: jeton });
     assert.deepEqual([re.visiteur_id, re.messages.length, re.conversation.contact_connu], [vid, 5, true], '2 du visiteur, 2 automatiques, 1 réponse ; pas la note');
+    assert.deepEqual(re.messages.map((m) => [m.auteur, !!m.auto]), [['visiteur', false], ['pixfeed', true], ['visiteur', false], ['pixfeed', true], ['pixfeed', false]], 'réponses automatiques marquées (champ email raccroché à la demande au retour)');
     await assert.rejects(C.ouvrir(db, { reprise: 'faux' }), /lien expiré/);
     // Lu par le visiteur : plus d'email pour ce message.
     await C.repondre(db, conv, { texte: 'Autre précision.' });

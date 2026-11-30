@@ -265,7 +265,8 @@ function lireContact(v) {
   return null;
 }
 // Message tel que le widget le voit : jamais une note, jamais un identifiant interne inutile.
-const versPublic = (m) => ({ id: Number(m.id), auteur: m.auteur === 'visiteur' ? 'visiteur' : 'pixfeed', texte: m.texte, cree_le: m.cree_le });
+// auto : réponse automatique (la demande d'email, sa confirmation) ; le widget y raccroche le champ email au retour.
+const versPublic = (m) => ({ id: Number(m.id), auteur: m.auteur === 'visiteur' ? 'visiteur' : 'pixfeed', texte: m.texte, cree_le: m.cree_le, ...(m.auteur === 'auto' ? { auto: true } : {}) });
 
 async function conversationDuVisiteur(db, visiteurId) {
   if (!UUID.test(String(visiteurId || ''))) return null;
