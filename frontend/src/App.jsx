@@ -31,6 +31,7 @@ const Quotes = lazy(() => import('./pages/Quotes'));
 const Invoices = lazy(() => import('./pages/Invoices'));
 const Settings = lazy(() => import('./pages/Settings'));
 const Maintenance = lazy(() => import('./pages/Maintenance'));
+const Messagerie = lazy(() => import('./pages/Messagerie'));
 
 // Composant ProtectedRoute pour protéger les routes
 const ProtectedRoute = ({ children }) => {
@@ -182,6 +183,14 @@ const App = () => {
             <ProtectedRoute>
               <Layout>
                 <Goals />
+              </Layout>
+            </ProtectedRoute>
+          } />
+
+          <Route path="/messagerie" element={
+            <ProtectedRoute>
+              <Layout>
+                <Messagerie />
               </Layout>
             </ProtectedRoute>
           } />

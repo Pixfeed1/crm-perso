@@ -1590,3 +1590,21 @@ export const scheduledEmailsAPI = {
   }
 };
 
+
+// Messagerie (chat du site) : boîte de réception, réglages, réponses enregistrées.
+export const messagerieAPI = {
+  lister: (params = {}) => apiRequest(`/messagerie?${new URLSearchParams(Object.fromEntries(Object.entries(params).filter(([, v]) => v))).toString()}`),
+  compteur: () => apiRequest('/messagerie/compteur'),
+  attente: (version) => apiRequest(`/messagerie/attente?version=${encodeURIComponent(version)}`),
+  detail: (id) => apiRequest(`/messagerie/${id}`),
+  repondre: (id, texte, note = false) => apiRequest(`/messagerie/${id}/messages`, 'POST', { texte, note }),
+  statut: (id, statut) => apiRequest(`/messagerie/${id}/statut`, 'POST', { statut }),
+  fiche: (id) => apiRequest(`/messagerie/${id}/fiche`, 'POST', {}),
+  supprimer: (id) => apiRequest(`/messagerie/${id}`, 'DELETE'),
+  reglages: () => apiRequest('/messagerie/reglages'),
+  enregistrerReglages: (data) => apiRequest('/messagerie/reglages', 'PUT', data),
+  reponses: () => apiRequest('/messagerie/reponses'),
+  creerReponse: (data) => apiRequest('/messagerie/reponses', 'POST', data),
+  modifierReponse: (id, data) => apiRequest(`/messagerie/reponses/${id}`, 'PUT', data),
+  supprimerReponse: (id) => apiRequest(`/messagerie/reponses/${id}`, 'DELETE')
+};

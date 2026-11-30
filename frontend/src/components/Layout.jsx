@@ -19,6 +19,8 @@ import { FiFile as InvoicesIcon } from 'react-icons/fi';
 import { FiLogOut as LogoutIcon } from 'react-icons/fi';
 import { FiBell, FiSettings, FiTool as MaintenanceIcon } from 'react-icons/fi';
 import { FiShare2 as SeoIcon } from 'react-icons/fi';
+import { FiMessageSquare as MessagerieIcon } from 'react-icons/fi';
+import { abonnerMessagerie, sonNouveauMessage } from '../services/messagerieLive';
 
 // Import des modals
 import RemindersModal from './reminders/RemindersModal';
@@ -35,6 +37,20 @@ const Layout = ({ children }) => {
   const [remindersOpen, setRemindersOpen] = useState(false);
   const [reminderCount, setReminderCount] = useState({ active: 0, overdue: 0 });
   const [searchOpen, setSearchOpen] = useState(false);
+  const [chatNonLus, setChatNonLus] = useState(0);
+
+  // Messagerie : messages non lus en direct (pastille, titre de l'onglet, petit son à l'arrivée).
+  useEffect(() => {
+    let avant = null;
+    const titre = document.title.replace(/^\(\d+\) /, '');
+    const stop = abonnerMessagerie((r) => {
+      setChatNonLus(r.non_lus || 0);
+      document.title = r.non_lus ? `(${r.non_lus}) ${titre}` : titre;
+      if (avant !== null && r.non_lus > avant) sonNouveauMessage();
+      avant = r.non_lus;
+    });
+    return () => { stop(); document.title = titre; };
+  }, []);
 
   useEffect(() => {
     setActiveModule(location.pathname);
@@ -86,6 +102,7 @@ const Layout = ({ children }) => {
   const navigationItems = [
     { path: '/dashboard', label: 'Dashboard', icon: <DashboardIcon /> },
     { path: '/portefeuille', label: 'Portefeuille', icon: <PortefeuilleIcon /> },
+    { path: '/messagerie', label: chatNonLus ? `Messagerie (${chatNonLus})` : 'Messagerie', icon: <MessagerieIcon /> },
     { path: '/maintenance', label: 'Maintenance', icon: <MaintenanceIcon /> },
     { path: '/quotes', label: 'Devis', icon: <QuotesIcon /> },
     { path: '/invoices', label: 'Finances', icon: <InvoicesIcon /> },
@@ -165,6 +182,22 @@ const Layout = ({ children }) => {
         <kbd className="hidden sm:inline px-2 py-1 bg-surface-muted/50 border border-border rounded text-xs text-text-muted">
           Ctrl+K
         </kbd>
+      </motion.button>
+
+      {/* Messagerie : pastille des messages non lus (chat du site) */}
+      <motion.button
+        className="crm-header-orb fixed top-4 right-36 z-50 w-12 h-12 sm:w-14 sm:h-14 bg-surface-strong rounded-full flex items-center justify-center shadow-xl hover:bg-border-strong transition-all"
+        whileHover={{ scale: 1.1 }}
+        whileTap={{ scale: 0.95 }}
+        onClick={() => navigate('/messagerie')}
+        title={chatNonLus ? `${chatNonLus} message(s) non lu(s)` : 'Messagerie'}
+      >
+        <MessagerieIcon className="text-xl sm:text-2xl" />
+        {chatNonLus > 0 && (
+          <span className="absolute -top-1 -right-1 bg-rose-500 text-white text-xs font-bold rounded-full w-5 h-5 sm:w-6 sm:h-6 flex items-center justify-center">
+            {chatNonLus > 9 ? '9+' : chatNonLus}
+          </span>
+        )}
       </motion.button>
 
       {/* Bouton Paramètres en haut à droite */}

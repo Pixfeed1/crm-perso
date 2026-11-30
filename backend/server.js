@@ -93,6 +93,14 @@ app.use(helmet({
   }
 }));
 
+// Chat du site (pixfeed.net) : script du widget chargé depuis un autre domaine (helmet le bloquerait par défaut) et
+// API publique avec son propre CORS (origines du chat seulement, sans cookies), montés avant le CORS général.
+app.get('/widget/chat.js', (req, res) => {
+  res.set({ 'Cross-Origin-Resource-Policy': 'cross-origin', 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=300' });
+  res.sendFile(path.join(__dirname, 'public', 'widget', 'chat.js'));
+});
+app.use('/api/public/chat', require('./routes/chatPublicRoutes'));
+
 // Middleware standard
 // CORS : liste blanche explicite via ALLOWED_ORIGINS (origines separees par des
 // virgules), sans aucun fallback permissif. Les credentials restent autorises.
@@ -226,6 +234,7 @@ app.use('/api/interactions', require('./routes/interactionRoutes'));
 app.use('/api/portefeuille/crawl', require('./routes/crawlRoutes'));
 app.use('/api/portefeuille/signaux', require('./routes/domainSignalRoutes')); // nouveaux domaines .fr (AFNIC)
 app.use('/api/portefeuille/marches', require('./routes/marchesRoutes')); // veille des marchés publics web (BOAMP)
+app.use('/api/messagerie', require('./routes/messagerieRoutes')); // boîte de réception (chat du site)
 app.use('/api/portefeuille/prestataires', require('./routes/prestataireRoutes')); // prestataires crédités en difficulté ou disparus (BODACC, SIRENE)
 app.use('/api/affaires', require('./routes/affairesRoutes')); // affaires (lot 5) : plusieurs par entreprise
 app.use('/api/campagnes', require('./routes/campaignRoutes')); // campagnes de prospection (préparer, relire, programmer)
@@ -363,6 +372,7 @@ async function startServer() {
   require('./services/veilleReddit').start(app.locals.db);         // veille Reddit toutes les 10 min, bilan le lundi
   require('./services/marchesService').start(app.locals.db);        // marchés publics web : relevé du BOAMP à 7 h 47 et 13 h 47
   require('./services/prestataireService').start(app.locals.db);
+  require('./services/chatService').start(app.locals.db);           // messagerie : réponse par email au visiteur parti (chaque minute), purge (4 h 12)
   require('./services/prestatairesBodacc').start(app.locals.db);    // agences web au BODACC chaque jour (6 h 37), leurs clients d'après leurs références   // prestataires crédités : vérification BODACC / SIRENE chaque lundi   // copie chiffrée sur Drive la nuit, test de relecture le dimanche
   // Prélèvements : les fiches restées « en attente » sont relues chez Stripe (webhook manqué)
   require('./services/maintenanceBillingService').startSyncEnAttente(app.locals.db);
