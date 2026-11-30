@@ -53,10 +53,18 @@ const arg = (n) => { const i = process.argv.indexOf(n); return i > 0 ? process.a
     console.log(`- ${p.domaine}${p.nom ? ` (${p.nom})` : ''} · ${p.nb_clients} site(s) client(s)`);
     for (const x of p.preuves || []) console.log(`    ${x.niveau === 0 ? 'faible' : 'indice'} : ${x.nature} (${x.source || 'vérification du site'} du ${fmt(x.date)})`);
   }
-  for (const s of ['procedure', 'ferme', 'a_verifier']) {
-    const liste = l.prestataires.filter((p) => p.statut === s && (s !== 'a_verifier' || p.verifie_le));
-    if (liste.length) console.log(`\n${{ procedure: 'En procédure', ferme: 'Fermés', a_verifier: 'À vérifier (fermés selon les registres, site actif)' }[s]} : ${liste.map((p) => `${p.domaine} (${p.nb_clients})`).join(', ')}`);
+  const groupes = {
+    'En procédure': (p) => p.statut === 'procedure',
+    'Fermés': (p) => p.statut === 'ferme',
+    'À vérifier (fermés selon les registres, site actif)': (p) => p.statut === 'a_verifier' && p.identite.statut === 'confirme' && p.verifie_le,
+    'Site trouvé par le nom, SIREN absent du site (BODACC, non confirmé)': (p) => p.identite.statut === 'a_verifier' && p.identite_statut === 'a_verifier',
+  };
+  for (const [titre, f] of Object.entries(groupes)) {
+    const liste = l.prestataires.filter(f);
+    if (liste.length) console.log(`\n${titre} (${liste.length}) : ${liste.map((p) => `${p.domaine} (${p.nb_clients})`).join(', ')}`);
   }
+  const erreurs = l.prestataires.filter((p) => /(BODACC|annuaire des entreprises) :/.test(p.erreur || ''));
+  if (erreurs.length) console.log(`\nDernière vérification en échec (BODACC ou annuaire), rattrapage automatique en cours ou à venir : ${erreurs.length}`);
 })().catch((e) => { console.error('Erreur :', e.message); process.exitCode = 1; })
   // Fin nette : des connexions HTTP gardées ouvertes (keep-alive) ne doivent pas retenir le script.
   .finally(async () => { await pool.end().catch(() => {}); process.exit(process.exitCode || 0); });
