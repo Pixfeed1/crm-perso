@@ -2,7 +2,8 @@
  * Chat PixFeed : widget autonome, servi par le CRM (https://crm.pixfeed.net/widget/chat.js).
  * Intégration : <script src="https://crm.pixfeed.net/widget/chat.js" data-source="migration-prestashop" defer></script>
  * Attributs : data-source (page d'origine), data-welcome (message d'accueil), data-api (adresse du CRM, facultatif).
- * Aucune dépendance, aucun secret, CSS isolé (préfixe pfc- sous #pfc-root). Les textes reçus sont affichés tels
+ * Aucune dépendance, aucun secret, CSS isolé (préfixe pfc- sous #pfc-root), au-dessus de tout élément du site
+ * (z-index 2147483000 : menus fixes, barre d'administration WordPress). Les textes reçus sont affichés tels
  * quels (textContent) : aucun HTML n'est jamais interprété.
  */
 (function () {
@@ -38,7 +39,7 @@
     '#pfc-root,#pfc-root *{box-sizing:border-box}',
     P + 'button,' + P + 'textarea,' + P + 'input{text-transform:none;letter-spacing:normal;min-height:0;box-shadow:none;margin:0}',
     P + '.pfc-ico{display:none}',
-    P + '.pfc-launch{position:fixed;right:24px;bottom:24px;z-index:900;display:flex;align-items:center;gap:10px;background:#8e44ad;color:#fff;border:0;border-radius:60px;padding:14px 22px 14px 16px;font:600 15px "Plus Jakarta Sans",system-ui,sans-serif;line-height:1.2;cursor:pointer;box-shadow:0 10px 30px rgba(142,68,173,.35)}',
+    P + '.pfc-launch{position:fixed;right:24px;bottom:24px;z-index:2147483000;display:flex;align-items:center;gap:10px;background:#8e44ad;color:#fff;border:0;border-radius:60px;padding:14px 22px 14px 16px;font:600 15px "Plus Jakarta Sans",system-ui,sans-serif;line-height:1.2;cursor:pointer;box-shadow:0 10px 30px rgba(142,68,173,.35)}',
     P + '.pfc-launch .dot{position:relative;width:10px;height:10px;border-radius:50%;background:#22c55e;flex:none}',
     P + '.pfc-launch .dot::before,' + P + '.pfc-launch .dot::after{content:"";position:absolute;inset:0;border-radius:50%;background:#22c55e;animation:pfcPulse 2s cubic-bezier(.2,.6,.4,1) infinite}',
     P + '.pfc-launch .dot::after{animation-delay:1s}',
@@ -46,7 +47,7 @@
     '@keyframes pfcPulse{0%{transform:scale(1);opacity:.7}100%{transform:scale(3.2);opacity:0}}',
     '@media (prefers-reduced-motion:reduce){' + P + '.pfc-launch .dot::before,' + P + '.pfc-launch .dot::after{animation:none}}',
     P + '.pfc-badge{position:absolute;top:-6px;left:-6px;min-width:22px;height:22px;padding:0 6px;border-radius:11px;background:#e11d48;color:#fff;font:700 12px/22px "Plus Jakarta Sans",system-ui,sans-serif;text-align:center}',
-    P + '.pfc-panel{position:fixed;right:24px;bottom:24px;z-index:901;width:380px;max-height:min(640px,calc(100vh - 48px));display:none;flex-direction:column;background:#fff;border-radius:22px;box-shadow:0 24px 60px rgba(15,23,42,.25);overflow:hidden;font-family:"Plus Jakarta Sans",system-ui,sans-serif;color:#0f172a;text-align:left}',
+    P + '.pfc-panel{position:fixed;right:24px;bottom:24px;z-index:2147483001;width:380px;max-height:min(640px,calc(100vh - 48px));max-height:min(640px,calc(100dvh - 48px));display:none;flex-direction:column;background:#fff;border-radius:22px;box-shadow:0 24px 60px rgba(15,23,42,.25);overflow:hidden;font-family:"Plus Jakarta Sans",system-ui,sans-serif;color:#0f172a;text-align:left}',
     P + '.pfc-panel.open{display:flex}',
     P + '.pfc-head{background:#0f172a;color:#fff;padding:18px 20px;display:flex;align-items:center;gap:12px}',
     P + '.pfc-av{width:40px;height:40px;border-radius:50%;background:#fff;display:flex;align-items:center;justify-content:center;flex:none}',
@@ -79,7 +80,7 @@
     P + '.pfc-legal a{color:#64748b;text-decoration:underline}',
     P + '.pfc-wa-top{display:none}',
     '@media (max-width:1023px){' + P + '.pfc-launch{width:58px;height:58px;padding:0;justify-content:center;border-radius:50%}' + P + '.pfc-launch .pfc-lbl{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}' + P + '.pfc-launch .pfc-ico{display:block}' + P + '.pfc-launch .dot{position:absolute;top:3px;right:3px;width:13px;height:13px;border:2px solid #fff}}',
-    '@media (max-width:640px){' + P + '.pfc-launch{right:16px;bottom:16px}' + P + '.pfc-panel{right:0;bottom:0;width:100%;max-height:100%;height:100%;border-radius:0}' + P + '.pfc-wa-top{display:flex;align-items:center;justify-content:center;gap:8px;margin:0 16px;padding:12px;border-radius:60px;background:#25d366;color:#fff;text-decoration:none;font-weight:600;font-size:14.5px}' + P + '.pfc-wa-top-wrap{background:#fff;padding:12px 0 0}' + P + '.pfc-alt .pfc-wa{display:none}}'
+    '@media (max-width:640px){' + P + '.pfc-launch{right:16px;bottom:16px}' + P + '.pfc-panel{right:0;bottom:0;top:0;left:0;width:100%;max-height:none;height:100%;height:100dvh;border-radius:0}' + P + '.pfc-wa-top{display:flex;align-items:center;justify-content:center;gap:8px;margin:0 16px;padding:12px;border-radius:60px;background:#25d366;color:#fff;text-decoration:none;font-weight:600;font-size:14.5px}' + P + '.pfc-wa-top-wrap{background:#fff;padding:12px 0 0}' + P + '.pfc-alt .pfc-wa{display:none}}'
   ].join('\n');
 
   var ICONES = {
