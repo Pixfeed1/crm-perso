@@ -68,7 +68,7 @@
     P + '.pfc-input{display:flex;gap:10px;padding:14px 16px;background:#fff;align-items:flex-end;margin:0}',
     // Champ sur une ligne au départ (20 px + 22 de marges + 2 de bordure = 44 px, la hauteur du bouton), sans barre de
     // défilement ; il grandit pendant la saisie jusqu'à 4 lignes, puis seulement défile (voir ajusterChamp).
-    P + '.pfc-input textarea{flex:1;display:block;resize:none;border:1px solid #e2dccf;border-radius:18px;padding:11px 14px;font:14.5px "Plus Jakarta Sans",system-ui,sans-serif;line-height:20px;height:44px;min-height:44px;max-height:104px;overflow-y:hidden;overflow-x:hidden;outline:none;background:#fff;color:#0f172a;white-space:pre-wrap;overflow-wrap:break-word}',
+    P + '.pfc-input textarea{box-sizing:border-box!important;flex:1;display:block;resize:none;border:1px solid #e2dccf;border-radius:18px;padding:11px 14px;font:14.5px "Plus Jakarta Sans",system-ui,sans-serif;line-height:20px;height:44px;min-height:44px;max-height:104px;overflow-y:hidden;overflow-x:hidden;outline:none;background:#fff;color:#0f172a;white-space:pre-wrap;overflow-wrap:break-word}',
     P + '.pfc-input textarea:focus{border-color:#8e44ad}',
     P + '.pfc-send{width:44px;height:44px;border-radius:50%;border:0;background:#8e44ad;color:#fff;cursor:pointer;display:flex;align-items:center;justify-content:center;flex:none;padding:0}',
     P + '.pfc-send:disabled{opacity:.5;cursor:default}',
@@ -176,17 +176,20 @@
   }
   function defiler() { ui.corps.scrollTop = ui.corps.scrollHeight; }
   // Hauteur du champ : une ligne au départ, grandit avec le texte jusqu'à 4 lignes ; au-delà seulement, il défile.
-  // Mesures lues dans le style calculé (le texte passe à 16 px sur mobile, contre le zoom automatique d'iOS).
+  // hauteur = scrollHeight + (offsetHeight - clientHeight) : la bordure réelle est mesurée (quel que soit le
+  // box-sizing imposé par le thème), sinon il manque 2 px et Windows affiche ses flèches de défilement.
   function ajusterChamp() {
     var t = ui.texte, cs = window.getComputedStyle(t);
     var ligne = parseFloat(cs.lineHeight) || 20;
-    var bords = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0) + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
-    var min = Math.ceil(ligne + bords), max = Math.ceil(4 * ligne + bords);
+    var marges = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
     t.style.overflowY = 'hidden';
-    t.style.height = min + 'px';
-    var voulu = t.scrollHeight + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
-    t.style.height = Math.max(min, Math.min(voulu, max)) + 'px';
-    t.style.overflowY = voulu > max + 1 ? 'auto' : 'hidden';
+    t.style.height = '0px';                       // mesure du contenu seul (scrollHeight ne descend pas sous la boîte)
+    var cadre = t.offsetHeight - t.clientHeight;  // bordures (et rien d'autre : défilement masqué)
+    var min = Math.ceil(ligne + marges + cadre), max = Math.ceil(4 * ligne + marges + cadre);
+    var voulu = Math.max(min, t.scrollHeight + cadre);
+    t.style.minHeight = min + 'px'; t.style.maxHeight = max + 'px';   // plafonds recalculés avec la vraie bordure
+    t.style.height = Math.min(voulu, max) + 'px';
+    t.style.overflowY = voulu > max ? 'auto' : 'hidden';
   }
   function afficher(m) {
     if (m.id && etat.vus[m.id]) return null;

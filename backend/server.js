@@ -96,7 +96,8 @@ app.use(helmet({
 // Chat du site (pixfeed.net) : script du widget chargé depuis un autre domaine (helmet le bloquerait par défaut) et
 // API publique avec son propre CORS (origines du chat seulement, sans cookies), montés avant le CORS général.
 app.get('/widget/chat.js', (req, res) => {
-  res.set({ 'Cross-Origin-Resource-Policy': 'cross-origin', 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=300' });
+  // Revalidé à chaque chargement (réponse 304 si inchangé) : une correction du widget arrive tout de suite sur le site.
+  res.set({ 'Cross-Origin-Resource-Policy': 'cross-origin', 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
   res.sendFile(path.join(__dirname, 'public', 'widget', 'chat.js'));
 });
 app.use('/api/public/chat', require('./routes/chatPublicRoutes'));
