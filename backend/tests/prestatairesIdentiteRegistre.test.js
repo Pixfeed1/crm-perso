@@ -59,6 +59,8 @@ test('registre : adresse du siège et dirigeant (ou entrepreneur) lus sur le sit
   // Site anglais sans rien du registre : rejet automatique ; illisible : jamais rejeté.
   const en = await B.verifierIdentite({ domaine: 'kitra.com', siren: S, nom: 'KITRA', registre: sas }, lecteur({ 'https://kitra.com/': '<html lang="en"><p>Kitra is a fashion brand from London. Shop our new collection and find your style with our team.</p></html>' }));
   assert.deepEqual([en.statut, en.par], ['rejete', 'auto']);
+  const enFr = await B.verifierIdentite({ domaine: 'kitra.fr', siren: S, nom: 'KITRA', registre: sas }, lecteur({ 'https://kitra.fr/': '<html lang="en"><p>Kitra is a fashion brand from London. Shop our new collection and find your style with our team.</p></html>' }));
+  assert.equal(enFr.statut, 'a_verifier', 'un .fr n\'est jamais rejeté automatiquement');
   assert.equal((await B.verifierIdentite({ domaine: 'muet.com', siren: S, nom: 'MUET' }, lecteur({}))).statut, 'a_verifier');
   // Coquille JavaScript que Chrome n'a pas pu afficher : langue illisible, jamais rejeté.
   const coquille = await B.verifierIdentite({ domaine: 'appli.com', siren: S, nom: 'APPLI' }, lecteur({ 'https://appli.com/': `<html><body><div id="root"></div><noscript>You need to enable JavaScript to run this app.</noscript>${'<script>var a=1;</script>'.repeat(5)}</body></html>` }));
@@ -145,6 +147,11 @@ test('relevé : agence confirmée par le registre (portefeuille, jamais citée) 
     PAGES['https://ancien.fr/'] = PAGES['https://kitra-consulting.fr/mentions-legales'];
     const r = await B.controlerIdentites(db, { ...deps, parSiren: async () => ({ found: true, ...REG[SIRENS.kitra] }) });
     assert.deepEqual(r.controles.map((c) => [c.domaine, c.statut]), [['ancien.fr', 'confirme_registre']], 'décisions manuelles jamais recontrôlées');
+    // Un .fr rejeté automatiquement avant cette règle est recontrôlé une fois.
+    await pool.query("INSERT INTO prestataires (domaine, nom, siren, siren_source, statut, gravite, identite_statut, identite_version, identite) VALUES ('rejete-avant.fr', 'REJETE', '222333444', 'BODACC, site trouvé par le nom', 'homonyme', 0, 'rejete', 2, '{\"par\": \"auto\"}')");
+    PAGES['https://rejete-avant.fr/'] = '<html lang="en"><p>We build things. Contact us for a quote about our services and products for your business today.</p></html>';
+    const r2 = await B.controlerIdentites(db, deps);
+    assert.deepEqual(r2.controles.map((c) => [c.domaine, c.statut]), [['rejete-avant.fr', 'a_verifier']]);
     assert.equal((await B.controlerIdentites(db, deps)).controles.length, 0);
   });
 });

@@ -417,9 +417,10 @@ async function verifierIdentite({ domaine, siren, nom, code_postal: cp = null, v
   const coquille = /<noscript|__NEXT_DATA__|__NUXT__|id=["'](root|app|__nuxt)["']|ng-version/i.test(accueil);
   const langueDeclaree = /<html[^>]*\blang\s*=\s*["']?[a-z]{2}/i.test(accueil);
   const lisible = !!accueil && (texte.trim().length >= 80 || langueDeclaree) && (!coquille || lues.some((p) => p.rendu));
-  if (statut === 'a_verifier' && lisible && !francais && !adresseFrance && !reg.adresse && !reg.personne) {
+  // Jamais pour un .fr : le domaine lui-même est un signal français.
+  if (statut === 'a_verifier' && lisible && !/\.fr$/i.test(domaine) && !francais && !adresseFrance && !reg.adresse && !reg.personne) {
     statut = 'rejete';
-    motif = 'rejet automatique : site ni en français ni avec une adresse en France, sans l\'adresse ni le dirigeant du registre';
+    motif = 'rejet automatique : domaine non .fr, site ni en français ni avec une adresse en France, sans l\'adresse ni le dirigeant du registre';
   }
   return {
     statut, confiance: statut === 'confirme' ? 100 : statut === 'confirme_registre' ? 90 : statut === 'rejete' ? 0 : Math.min(70, score),
@@ -499,7 +500,8 @@ async function controlerIdentites(db, deps = {}, { limite = 30, portefeuilles = 
   const out = { controles: [], confirmes: [], a_verifier: [], homonymes: [], faux_clients_detaches: 0, portefeuilles_revus: [] };
   const { rows } = await db.pool.query(
     `SELECT p.domaine, p.nom, p.siren, b.nom AS nom_bodacc, b.code_postal, b.ville FROM prestataires p LEFT JOIN prestataires_bodacc b ON b.siren = p.siren
-      WHERE p.siren_source = ANY($2::text[]) AND COALESCE(p.identite_version, 0) < $3 AND COALESCE(p.identite->>'par', '') <> 'manuel' AND p.ignore_le IS NULL
+      WHERE p.siren_source = ANY($2::text[]) AND COALESCE(p.identite->>'par', '') <> 'manuel' AND p.ignore_le IS NULL
+        AND (COALESCE(p.identite_version, 0) < $3 OR (p.identite->>'par' = 'auto' AND p.domaine ~ '\.fr$'))   -- .fr rejetés avant la règle du 30/11
       ORDER BY p.domaine LIMIT $1`, [limite, SOURCES_NOM, IDENTITE_VERSION]);
   for (const p of rows) {
     const e = p.siren ? await x.parSiren(p.siren).catch(() => null) : null;   // adresse du siège, dirigeant

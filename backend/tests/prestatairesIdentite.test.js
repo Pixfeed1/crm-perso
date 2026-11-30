@@ -74,7 +74,7 @@ test('homonymes et faux clients : non-régression sur les cas du 23/11', { skip:
     for (const d of ['thomasnavarro.com', 'nobins.com', 'aelys.com']) assert.ok(!dans.includes(d), `${d} hors liste`);
     const tn = await P.detail(db, 'thomasnavarro.com');
     assert.deepEqual([tn.statut, tn.identite.statut, tn.identite.par, tn.gravite, tn.clients.length], ['homonyme', 'rejete', 'auto', 0, 0]);
-    assert.match(tn.preuves[0].nature, /^homonyme : rejet automatique : site ni en français ni avec une adresse en France/);
+    assert.match(tn.preuves[0].nature, /^homonyme : rejet automatique : domaine non \.fr, site ni en français ni avec une adresse en France/);
     assert.deepEqual([l.totaux.a_verifier, l.totaux.homonyme], [2, 3]);
     assert.equal((await pool.query("SELECT statut FROM prestataires_bodacc WHERE siren = '800000004'")).rows[0].statut, 'homonyme');
 

@@ -100,7 +100,7 @@ test('identité du site : jamais confirmée par le nom seul ; confiance d\'aprè
   const x = deps();
   const dy = await B.verifierIdentite({ domaine: 'doubleyou.com', siren: S.doubleyou, nom: 'DOUBLE YOU', code_postal: '92210', ville: 'Saint-Cloud' }, x);
   assert.deepEqual([dy.statut, dy.par, dy.confiance, dy.indices], ['rejete', 'auto', 0, ['raison sociale exacte', 'page de mentions légales ou CGV']], 'site espagnol : rejet automatique');
-  assert.match(B.texteIdentite(dy), /^rejet automatique : site ni en français ni avec une adresse en France/);
+  assert.match(B.texteIdentite(dy), /^rejet automatique : domaine non \.fr, site ni en français ni avec une adresse en France/);
   const oz = await B.verifierIdentite({ domaine: 'ozmoz.fr', siren: S.ozmoz, nom: 'OZMOZ', code_postal: '59000', ville: 'Lille' }, x);
   assert.deepEqual([oz.statut, oz.confiance, oz.indices], ['a_verifier', 45, ['domaine .fr', 'site en français', 'raison sociale exacte']]);
   assert.match(B.texteIdentite(oz), /^SIREN absent du site, confiance 45\/100 : domaine \.fr, site en français, raison sociale exacte$/);
