@@ -24,14 +24,47 @@ const CANAUX = ['site', 'whatsapp', 'messenger', 'instagram'];
 const STATUTS = ['ouverte', 'en_attente', 'close'];
 
 // ---------- temps réel ----------
+// Bus en mémoire, relayé entre processus par PostgreSQL (NOTIFY chat_evt) : un message écrit par un autre processus
+// (script, connecteur, webhook) arrive aussi en direct au widget et au CRM. La notification ne porte que des
+// identifiants ; le processus qui écoute relit le message en base.
 const bus = new EventEmitter();
 bus.setMaxListeners(0);
 let version = 0;
-// evt.visiteur_id : événement pour le widget de ce visiteur ; toujours un signal pour le CRM (compteur, listes).
-function signaler(evt = {}) {
+const INSTANCE = crypto.randomBytes(6).toString('hex');
+let poolNotif = null;
+function emettre(evt) {
   version += 1;
   if (evt.visiteur_id && evt.message) bus.emit(`v:${evt.visiteur_id}`, evt);
   bus.emit('crm', { version, type: evt.type || 'maj', conversation_id: evt.conversation_id || null });
+}
+// evt.visiteur_id : événement pour le widget de ce visiteur ; toujours un signal pour le CRM (compteur, listes).
+function signaler(evt = {}) {
+  emettre(evt);
+  if (poolNotif) {
+    const charge = { o: INSTANCE, type: evt.type || 'maj', conversation_id: evt.conversation_id || null, visiteur_id: evt.message ? evt.visiteur_id : null, message_id: evt.message ? evt.message.id : null };
+    poolNotif.query('SELECT pg_notify($1, $2)', ['chat_evt', JSON.stringify(charge)]).catch(() => {});
+  }
+}
+/** Écoute des événements des autres processus (serveur du CRM). Se reconnecte seule après une coupure. */
+async function ecouter(db) {
+  let client;
+  const relancer = () => { try { client && client.release(true); } catch { /* déjà rendu */ } client = null; setTimeout(() => ecouter(db).catch(() => {}), 5000); };
+  try {
+    client = await db.pool.connect();
+    client.on('notification', async (n) => {
+      let e; try { e = JSON.parse(n.payload); } catch { return; }
+      if (!e || e.o === INSTANCE) return;
+      let message = null;
+      if (e.message_id && e.visiteur_id) {
+        const m = (await db.pool.query("SELECT id, auteur, texte, cree_le FROM chat_messages WHERE id = $1 AND type = 'message'", [e.message_id]).catch(() => ({ rows: [] }))).rows[0];
+        if (m) message = versPublic(m);
+      }
+      emettre({ type: e.type, conversation_id: e.conversation_id, visiteur_id: message ? e.visiteur_id : null, message });
+    });
+    client.on('error', relancer);
+    await client.query('LISTEN chat_evt');
+    return client;
+  } catch (e) { relancer(); return null; }
 }
 const versionCourante = () => version;
 /** Attente longue côté CRM : résout dès qu'un changement survient après `depuis`, sinon au bout du délai. */
@@ -49,6 +82,7 @@ function abonner(visiteurId, fn) { bus.on(`v:${visiteurId}`, fn); return () => b
 // ---------- tables ----------
 const prets = new WeakSet();
 async function assurerTables(q) {
+  poolNotif = q;
   if (prets.has(q)) return;
   await q.query(`
     CREATE TABLE IF NOT EXISTS chat_conversations (
@@ -262,6 +296,7 @@ async function ouvrir(db, { visiteur_id: vid = null, reprise = null } = {}) {
 }
 
 async function ajouterMessage(db, convId, { auteur, texte, type = 'message', livraison = null }) {
+  poolNotif = db.pool;
   return (await db.pool.query('INSERT INTO chat_messages (conversation_id, auteur, type, texte, livraison) VALUES ($1, $2, $3, $4, $5) RETURNING *', [convId, auteur, type, texte, livraison])).rows[0];
 }
 
@@ -308,6 +343,7 @@ async function envoyerVisiteur(db, { visiteur_id: vid, texte, source: src = null
 
 /** Email ou téléphone laissé par le visiteur ; avec un email, rattachement à la fiche prospect. */
 async function contactVisiteur(db, { visiteur_id: vid, contact } = {}) {
+  poolNotif = db.pool;
   const conv = await conversationDuVisiteur(db, vid);
   if (!conv) throw err(404, 'écrivez d\'abord votre message');
   const c = lireContact(contact);
@@ -336,6 +372,7 @@ async function attendrePublic(db, { visiteur_id: vid, apres = 0, delai = 25000 }
 }
 /** Le visiteur a lu mes réponses jusqu'à `jusqua` (plus d'email pour celles-là). */
 async function marquerLuVisiteur(db, { visiteur_id: vid, jusqua } = {}) {
+  poolNotif = db.pool;
   const conv = await conversationDuVisiteur(db, vid);
   if (!conv) return { lus: 0 };
   const r = await db.pool.query("UPDATE chat_messages SET lu_le = NOW() WHERE conversation_id = $1 AND auteur <> 'visiteur' AND id <= $2 AND lu_le IS NULL", [conv.id, Number(jusqua) || 0]);
@@ -347,6 +384,7 @@ async function marquerLuVisiteur(db, { visiteur_id: vid, jusqua } = {}) {
 // ---------- fiche prospect ----------
 /** Conversation avec un email : rattachée à la fiche qui porte cet email, sinon une fiche est créée. */
 async function lierFiche(db, convId) {
+  poolNotif = db.pool;
   const c = (await db.pool.query('SELECT * FROM chat_conversations WHERE id = $1', [convId])).rows[0];
   if (!c || !c.email) throw err(400, 'aucun email connu pour cette conversation');
   if (c.lead_id && (await db.pool.query('SELECT 1 FROM leads WHERE id = $1', [c.lead_id])).rows.length) return { lead_id: c.lead_id, cree: false };
@@ -407,6 +445,7 @@ async function detail(db, id, { marquerLu = true } = {}) {
 }
 /** Ma réponse (partie vers le widget, puis par email si le visiteur est parti) ou une note interne. */
 async function repondre(db, id, { texte, note = false } = {}) {
+  poolNotif = db.pool;
   const c = (await db.pool.query('SELECT * FROM chat_conversations WHERE id = $1', [Number(id)])).rows[0];
   if (!c) throw err(404, 'conversation introuvable');
   const t = nettoyer(texte);
@@ -421,6 +460,7 @@ async function repondre(db, id, { texte, note = false } = {}) {
   return { message: { ...m, id: Number(m.id) } };
 }
 async function changerStatut(db, id, statut) {
+  poolNotif = db.pool;
   if (!STATUTS.includes(statut)) throw err(400, `statut : ${STATUTS.join(', ')}`);
   const r = await db.pool.query(`UPDATE chat_conversations SET statut = $2, close_le = CASE WHEN $2 = 'close' THEN NOW() ELSE NULL END WHERE id = $1 RETURNING id, statut`, [Number(id), statut]);
   if (!r.rowCount) throw err(404, 'conversation introuvable');
@@ -429,6 +469,7 @@ async function changerStatut(db, id, statut) {
 }
 /** Suppression à la demande (conversation et messages) ; la fiche prospect n'est pas touchée. */
 async function supprimer(db, id, { motif = 'demande du visiteur' } = {}) {
+  poolNotif = db.pool;
   const n = (await db.pool.query('SELECT COUNT(*)::int AS n FROM chat_messages WHERE conversation_id = $1', [Number(id)])).rows[0].n;
   const r = await db.pool.query('DELETE FROM chat_conversations WHERE id = $1', [Number(id)]);
   if (!r.rowCount) throw err(404, 'conversation introuvable');
@@ -521,6 +562,7 @@ async function purger(db) {
 function start(db) {
   const cron = require('node-cron');
   assurerTables(db.pool).catch((e) => console.error('[Messagerie] tables :', e.message));
+  ecouter(db).catch((e) => console.error('[Messagerie] écoute :', e.message));
   cron.schedule('* * * * *', () => envoyerEmailsAbsents(db).catch((e) => console.error('[Messagerie] emails :', e.message)), { timezone: 'Europe/Paris' });
   cron.schedule('12 4 * * *', () => purger(db).then((r) => { if (r.conversations) console.log(`[Messagerie] purge : ${r.conversations} conversation(s), ${r.messages} message(s)`); }).catch((e) => console.error('[Messagerie] purge :', e.message)), { timezone: 'Europe/Paris' });
 }
@@ -529,5 +571,5 @@ module.exports = {
   assurerTables, lireReglages, ecrireReglages, disponible, configPublique, originesAutorisees, nettoyer, lireContact,
   ouvrir, envoyerVisiteur, contactVisiteur, lirePublic, attendrePublic, marquerLuVisiteur, conversationDuVisiteur, toucher,
   lierFiche, lister, compteur, detail, repondre, changerStatut, supprimer, reponses, enregistrerReponse, supprimerReponse,
-  envoyerEmailsAbsents, purger, start, attendreCrm, abonner, versionCourante, messagesPublics, TEXTE_MAX, DEFAUTS,
+  envoyerEmailsAbsents, purger, start, ecouter, attendreCrm, abonner, versionCourante, messagesPublics, TEXTE_MAX, DEFAUTS,
 };

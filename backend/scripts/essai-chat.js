@@ -21,9 +21,9 @@ const appel = async (chemin, o = {}) => {
   let conv = null;
   try {
     const w = await fetch(`${BASE}/widget/chat.js`);
-    console.log(`1. Widget : HTTP ${w.status}, Cross-Origin-Resource-Policy = ${w.headers.get('cross-origin-resource-policy') || 'absent'} ${w.status === 200 && w.headers.get('cross-origin-resource-policy') === 'cross-origin' ? 'OK' : 'PROBLÈME'}`);
+    console.log(`1. Le site peut charger le chat : ${w.status === 200 && w.headers.get('cross-origin-resource-policy') === 'cross-origin' ? 'OK' : `PROBLÈME (HTTP ${w.status})`}`);
     const cfg = await appel('/config');
-    console.log(`2. API publique : HTTP ${cfg.status}, CORS pour ${ORIGINE} : ${cfg.cors === ORIGINE ? 'OK' : `PROBLÈME (${cfg.cors})`}, disponible : ${cfg.corps.disponible ? 'oui' : 'non'}`);
+    console.log(`2. pixfeed.net peut parler au CRM : ${cfg.status === 200 && cfg.cors === ORIGINE ? 'OK' : `PROBLÈME (HTTP ${cfg.status})`} · vous êtes affiché ${cfg.corps.disponible ? 'disponible' : 'indisponible'} en ce moment`);
     const vid = (await appel('/conversation', { method: 'POST', body: '{}' })).corps.visiteur_id;
     const m = await appel('/messages', { method: 'POST', body: JSON.stringify({ visiteur_id: vid, texte: 'Essai technique du chat (supprimé automatiquement)', source: 'essai-chat' }) });
     if (m.status !== 200) throw new Error(`envoi refusé : HTTP ${m.status} ${m.corps.message || ''}`);
@@ -43,14 +43,15 @@ const appel = async (chemin, o = {}) => {
       req.on('error', () => {});
       setTimeout(() => { req.destroy(); ok({ pret, recu }); }, 15000);
     });
-    if (sse.recu !== null) console.log(`3. Temps réel (SSE) : OK, flux ouvert en ${sse.pret} ms, réponse reçue ${sse.recu - sse.pret} ms après`);
+    if (sse.recu !== null) console.log(`3. Votre réponse arrive en direct chez le visiteur : OK (${sse.recu - sse.pret} ms)`);
     else {
-      console.log(`3. Temps réel (SSE) : ${sse.pret === null ? 'flux jamais ouvert' : 'réponse retenue'} par le proxy → le widget passera en attente longue`);
+      console.log('3. Réponse en direct : bloquée par le serveur web → le chat passe par sa solution de secours, essayée ci-dessous');
       const debut = Date.now();
       const attente = appel(`/messages?visiteur_id=${vid}&apres=999999999&attendre=1`);
       setTimeout(() => C.repondre(db, conv, { texte: 'Seconde réponse' }).catch(() => {}), 500);
       const r = await attente;
-      console.log(`   Attente longue : HTTP ${r.status} en ${Date.now() - debut} ms ${r.status === 200 && Date.now() - debut < 10000 ? 'OK' : 'PROBLÈME'}`);
+      const ms = Date.now() - debut;
+      console.log(`   Solution de secours : ${r.status === 200 && ms < 10000 ? `OK, la réponse arrive en ${ms} ms` : `PROBLÈME (HTTP ${r.status}, ${ms} ms)`}`);
     }
   } catch (e) { console.error('Erreur :', e.message); process.exitCode = 1; }
   finally {

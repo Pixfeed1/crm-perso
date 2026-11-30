@@ -224,3 +224,37 @@ test('API publique : CORS du chat, piège, limites, temps réel (SSE et attente 
     } finally { srv.close(); }
   });
 });
+
+test('temps réel entre processus : un message écrit ailleurs arrive au widget et au CRM (PostgreSQL NOTIFY)', { skip: !hasDb() && 'TEST_DATABASE_URL absent' }, async () => {
+  await withSchema('chat_notify', async ({ pool }) => {
+    const db = { pool };
+    await base(pool);
+    // Deux copies du module = deux processus (le serveur du CRM qui écoute, un script ou un connecteur qui écrit).
+    const chemin = require.resolve('../services/chatService');
+    delete require.cache[chemin];
+    const serveur = require('../services/chatService');
+    delete require.cache[chemin];
+    const autre = require('../services/chatService');
+    delete require.cache[chemin];
+    const client = await serveur.ecouter(db);
+    try {
+      const vid = (await serveur.ouvrir(db, {})).visiteur_id;
+      await serveur.envoyerVisiteur(db, { visiteur_id: vid, texte: 'Bonjour', ip: '1.1.1.1' });
+      const conv = (await serveur.conversationDuVisiteur(db, vid)).id;
+      const recu = new Promise((ok) => { const stop = serveur.abonner(vid, (e) => { if (e.message.texte === 'Réponse écrite ailleurs') { stop(); ok(e.message); } }); });
+      const crm = serveur.attendreCrm(serveur.versionCourante(), 5000);
+      await autre.repondre(db, conv, { texte: 'Réponse écrite ailleurs' });
+      const m = await Promise.race([recu, new Promise((ok) => setTimeout(() => ok(null), 4000))]);
+      assert.ok(m, 'message relayé au widget');
+      assert.deepEqual([m.auteur, m.texte], ['pixfeed', 'Réponse écrite ailleurs']);
+      assert.equal((await crm).change, true, 'CRM prévenu');
+      // Une note n'est jamais relayée au widget.
+      let fuite = false;
+      const stop = serveur.abonner(vid, () => { fuite = true; });
+      await autre.repondre(db, conv, { texte: 'note', note: true });
+      await new Promise((ok) => setTimeout(ok, 500));
+      stop();
+      assert.equal(fuite, false);
+    } finally { client && client.release(true); }
+  });
+});
