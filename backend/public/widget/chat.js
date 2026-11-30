@@ -66,7 +66,9 @@
     P + '.pfc-contact input{flex:1;min-width:0;border:1px solid #e2dccf;border-radius:60px;padding:9px 14px;font:14px "Plus Jakarta Sans",system-ui,sans-serif;background:#fff;color:#0f172a}',
     P + '.pfc-contact button{border:0;border-radius:60px;background:#0f172a;color:#fff;padding:9px 16px;font:600 13px "Plus Jakarta Sans",system-ui,sans-serif;cursor:pointer}',
     P + '.pfc-input{display:flex;gap:10px;padding:14px 16px;background:#fff;align-items:flex-end;margin:0}',
-    P + '.pfc-input textarea{flex:1;resize:none;border:1px solid #e2dccf;border-radius:18px;padding:11px 14px;font:14.5px "Plus Jakarta Sans",system-ui,sans-serif;line-height:1.4;max-height:110px;outline:none;background:#fff;color:#0f172a}',
+    // Champ sur une ligne au départ (20 px + 22 de marges + 2 de bordure = 44 px, la hauteur du bouton), sans barre de
+    // défilement ; il grandit pendant la saisie jusqu'à 4 lignes, puis seulement défile (voir ajusterChamp).
+    P + '.pfc-input textarea{flex:1;display:block;resize:none;border:1px solid #e2dccf;border-radius:18px;padding:11px 14px;font:14.5px "Plus Jakarta Sans",system-ui,sans-serif;line-height:20px;height:44px;min-height:44px;max-height:104px;overflow-y:hidden;overflow-x:hidden;outline:none;background:#fff;color:#0f172a;white-space:pre-wrap;overflow-wrap:break-word}',
     P + '.pfc-input textarea:focus{border-color:#8e44ad}',
     P + '.pfc-send{width:44px;height:44px;border-radius:50%;border:0;background:#8e44ad;color:#fff;cursor:pointer;display:flex;align-items:center;justify-content:center;flex:none;padding:0}',
     P + '.pfc-send:disabled{opacity:.5;cursor:default}',
@@ -80,7 +82,7 @@
     P + '.pfc-legal a{color:#64748b;text-decoration:underline}',
     P + '.pfc-wa-top{display:none}',
     '@media (max-width:1023px){' + P + '.pfc-launch{width:58px;height:58px;padding:0;justify-content:center;border-radius:50%}' + P + '.pfc-launch .pfc-lbl{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}' + P + '.pfc-launch .pfc-ico{display:block}' + P + '.pfc-launch .dot{position:absolute;top:3px;right:3px;width:13px;height:13px;border:2px solid #fff}}',
-    '@media (max-width:640px){' + P + '.pfc-launch{right:16px;bottom:16px}' + P + '.pfc-panel{right:0;bottom:0;top:0;left:0;width:100%;max-height:none;height:100%;height:100dvh;border-radius:0}' + P + '.pfc-wa-top{display:flex;align-items:center;justify-content:center;gap:8px;margin:0 16px;padding:12px;border-radius:60px;background:#25d366;color:#fff;text-decoration:none;font-weight:600;font-size:14.5px}' + P + '.pfc-wa-top-wrap{background:#fff;padding:12px 0 0}' + P + '.pfc-alt .pfc-wa{display:none}}'
+    '@media (max-width:640px){' + P + '.pfc-launch{right:16px;bottom:16px}' + P + '.pfc-panel{right:0;bottom:0;top:0;left:0;width:100%;max-height:none;height:100%;height:100dvh;border-radius:0}' + P + '.pfc-wa-top{display:flex;align-items:center;justify-content:center;gap:8px;margin:0 16px;padding:12px;border-radius:60px;background:#25d366;color:#fff;text-decoration:none;font-weight:600;font-size:14.5px}' + P + '.pfc-wa-top-wrap{background:#fff;padding:12px 0 0}' + P + '.pfc-alt .pfc-wa{display:none}' + P + '.pfc-input textarea{font-size:16px;line-height:22px;height:46px;min-height:46px;max-height:112px}}'
   ].join('\n');
 
   var ICONES = {
@@ -125,7 +127,7 @@
     var f = el('form', 'pfc-input'); f.setAttribute('novalidate', '');
     ui.texte = el('textarea'); ui.texte.rows = 1; ui.texte.maxLength = 2000; ui.texte.placeholder = 'Écrivez votre message'; ui.texte.setAttribute('aria-label', 'Votre message');
     ui.texte.addEventListener('keydown', function (e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); envoyer(); } });
-    ui.texte.addEventListener('input', function () { ui.texte.style.height = 'auto'; ui.texte.style.height = Math.min(110, ui.texte.scrollHeight) + 'px'; });
+    ui.texte.addEventListener('input', ajusterChamp);
     f.appendChild(ui.texte);
     var piege = el('div', 'pfc-piege'); piege.setAttribute('aria-hidden', 'true');
     ui.piege = el('input'); ui.piege.type = 'text'; ui.piege.name = 'site_web'; ui.piege.tabIndex = -1; ui.piege.autocomplete = 'off'; piege.appendChild(ui.piege); f.appendChild(piege);
@@ -173,6 +175,19 @@
     return d;
   }
   function defiler() { ui.corps.scrollTop = ui.corps.scrollHeight; }
+  // Hauteur du champ : une ligne au départ, grandit avec le texte jusqu'à 4 lignes ; au-delà seulement, il défile.
+  // Mesures lues dans le style calculé (le texte passe à 16 px sur mobile, contre le zoom automatique d'iOS).
+  function ajusterChamp() {
+    var t = ui.texte, cs = window.getComputedStyle(t);
+    var ligne = parseFloat(cs.lineHeight) || 20;
+    var bords = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0) + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+    var min = Math.ceil(ligne + bords), max = Math.ceil(4 * ligne + bords);
+    t.style.overflowY = 'hidden';
+    t.style.height = min + 'px';
+    var voulu = t.scrollHeight + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+    t.style.height = Math.max(min, Math.min(voulu, max)) + 'px';
+    t.style.overflowY = voulu > max + 1 ? 'auto' : 'hidden';
+  }
   function afficher(m) {
     if (m.id && etat.vus[m.id]) return null;
     if (m.id) { etat.vus[m.id] = true; if (m.id > etat.dernier) etat.dernier = m.id; }
@@ -257,7 +272,7 @@
     if (!v || etat.envoi) return;
     etat.envoi = true; ui.bouton.disabled = true;
     var d = bulle('me pfc-attente', 'Vous', v); ui.corps.appendChild(d); defiler();
-    ui.texte.value = ''; ui.texte.style.height = 'auto';
+    ui.texte.value = ''; ajusterChamp();
     (etat.visiteur ? Promise.resolve() : charger({}))
       .then(function () { return api('POST', '/messages', { visiteur_id: etat.visiteur, texte: v, source: SOURCE, page_url: location.href.split('#')[0], site_web: ui.piege.value }); })
       .then(function (r) {
@@ -267,13 +282,13 @@
         if (r.auto) { var a = afficher(r.auto); if (r.demander_contact && a) formulaireContact(a); }
         tempsReel();
       })
-      .catch(function (x) { d.parentNode && d.parentNode.removeChild(d); ui.texte.value = v; erreur(x.message); })
+      .catch(function (x) { d.parentNode && d.parentNode.removeChild(d); ui.texte.value = v; ajusterChamp(); erreur(x.message); })
       .then(function () { etat.envoi = false; ui.bouton.disabled = false; });
   }
 
   function ouvrir() {
     etat.ouvert = true; ui.panneau.classList.add('open'); ui.lanceur.style.display = 'none';
-    etat.nonLus = 0; badge(); marquerLu(); defiler();
+    etat.nonLus = 0; badge(); marquerLu(); defiler(); ajusterChamp();
     setTimeout(function () { ui.texte.focus(); }, 50);
   }
   function fermerPanneau() { etat.ouvert = false; ui.panneau.classList.remove('open'); ui.lanceur.style.display = ''; }
