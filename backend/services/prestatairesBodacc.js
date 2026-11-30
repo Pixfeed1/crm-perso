@@ -65,7 +65,7 @@ function liquidateur(a) {
   return m ? `${m[1].charAt(0).toUpperCase()}${m[1].slice(1).toLowerCase()} : ${m[2].replace(/\s*,\s*$/, '').trim()}` : null;
 }
 async function getDefaut(url, params) {
-  const r = await axios.get(url, { params, timeout: 30000, headers: { 'User-Agent': 'CRM-PixFeed/1.0' }, validateStatus: () => true });
+  const r = await require('./prestataireService').getBodacc(url, params);   // refus passagers réessayés
   if (r.status >= 400) throw new Error(`BODACC a répondu ${r.status}`);
   return r.data;
 }

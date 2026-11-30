@@ -142,14 +142,23 @@ function motif(p) {
 }
 
 // ---------- sources ----------
+// Appel au BODACC : refus passager (403 ou 429 quand on l'interroge trop vite, 5xx, réseau) réessayé après 5 s, 20 s
+// puis 60 s ; renvoie la dernière réponse sinon.
+const ATTENTES_BODACC = [5000, 20000, 60000];
+async function getBodacc(url, params, { attentes = ATTENTES_BODACC, http = axios.get } = {}) {
+  for (let i = 0; ; i++) {
+    let res = null, erreur = null;
+    try { res = await http(url, { params, timeout: 30000, headers: { 'User-Agent': 'CRM-PixFeed/1.0' }, validateStatus: () => true }); } catch (e) { erreur = e; }
+    const passager = erreur || [403, 429].includes(res.status) || res.status >= 500;
+    if (!passager || i >= attentes.length) { if (erreur) throw erreur; return res; }
+    await sleep(attentes[i]);
+  }
+}
 // BODACC (open data DILA) : annonces d'un SIREN. registre = ["123 456 789", "123456789"] selon les annonces.
-async function annoncesBodacc(siren) {
+async function annoncesBodacc(siren, opts = {}) {
   const s = String(siren).replace(/\D/g, '');
   const espace = `${s.slice(0, 3)} ${s.slice(3, 6)} ${s.slice(6)}`;
-  const res = await axios.get(BODACC_URL(), {
-    params: { where: `registre="${s}" OR registre="${espace}"`, order_by: 'dateparution desc', limit: 50 },
-    timeout: 20000, headers: { 'User-Agent': 'CRM-PixFeed/1.0' }, validateStatus: () => true,
-  });
+  const res = await getBodacc(BODACC_URL(), { where: `registre="${s}" OR registre="${espace}"`, order_by: 'dateparution desc', limit: 50 }, opts);
   if (res.status >= 400) throw new Error(`BODACC a répondu ${res.status}${res.data && res.data.message ? ` : ${res.data.message}` : ''}`);
   const recs = (res.data && (res.data.results || res.data.records)) || [];
   return recs.map((x) => x.fields || x).filter((x) => [].concat(x.registre || []).some((v) => String(v).replace(/\D/g, '') === s));
@@ -224,6 +233,7 @@ async function verifier(db, { domaines = null, limite = 200, pas_depuis: depuis 
   const lignes = await x.detect(liste.map((p) => p.domaine)).catch(() => { detectOk = false; return []; });
   const parDomaine = new Map(lignes.map((r) => [hote(r.domain), r]));
   const resultats = [];
+  let refusBodacc = 0;   // échecs de suite : au 3e, le BODACC n'est plus interrogé pendant ce passage
   for (const p of liste) {
     const maintenant = x.maintenant();
     const preuves = [];
@@ -251,7 +261,12 @@ async function verifier(db, { domaines = null, limite = 200, pas_depuis: depuis 
         const m = await x.enrichMatch({ query: row.title, domain: p.domaine, title: row.title, code_postal_site: row.code_postal_site || '' });
         if (m.found && ['sur', 'certain'].includes(m.match)) { entreprise = m; siren = m.siren; source = 'rapprochement sûr par le nom'; }
       }
-    } catch (e) { erreurs.push(`annuaire des entreprises : ${e.message}`); }
+    } catch (e) { erreurs.push(`annuaire des entreprises : ${e.message}`); entreprise = { found: false, error: e.message }; }
+    // Annuaire injoignable : les preuves SIRENE déjà établies sont gardées (jamais effacées par une panne).
+    if (entreprise && !entreprise.found && entreprise.error && !/invalide|introuvable/i.test(entreprise.error)) {
+      if (!erreurs.length) erreurs.push(`annuaire des entreprises : ${entreprise.error}`);
+      preuves.push(...(p.preuves || []).filter((e) => e && e.source === 'SIRENE'));
+    }
     if (entreprise && entreprise.found) {
       nom = entreprise.raison_sociale || nom;
       if (entreprise.etat === 'C') preuves.push({ source: 'SIRENE', type: 'cessee', niveau: 2, nature: 'entreprise cessée dans le répertoire SIRENE', date: entreprise.date_fermeture || null, url: `https://annuaire-entreprises.data.gouv.fr/entreprise/${siren}` });
@@ -259,11 +274,18 @@ async function verifier(db, { domaines = null, limite = 200, pas_depuis: depuis 
     if (siren) {
       try {
         const limiteDate = new Date(maintenant.getTime() - MOIS_BODACC * 30.5 * 86400000).toISOString().slice(0, 10);
-        for (const a of await x.bodacc(siren)) {
+        if (refusBodacc >= 3) throw new Error('indisponible (3 échecs de suite), non interrogé');
+        const annonces = await x.bodacc(siren).catch((e) => { refusBodacc++; throw e; });
+        refusBodacc = 0;
+        for (const a of annonces) {
           const pr = preuveBodacc(a);
           if (pr && (!pr.date || pr.date >= limiteDate)) preuves.push(pr);
         }
-      } catch (e) { erreurs.push(`BODACC : ${e.message}`); }
+      } catch (e) {
+        // BODACC injoignable ou qui refuse : les preuves BODACC déjà établies sont gardées, revérifiées au rattrapage.
+        erreurs.push(`BODACC : ${e.message}`);
+        preuves.push(...(p.preuves || []).filter((e2) => e2 && e2.source === 'BODACC'));
+      }
     }
     const site = signauxSite(row, { maintenant, echecsAvant: Number(p.echecs_site) || 0, detectOk });
     preuves.push(...site.preuves);
@@ -398,6 +420,15 @@ function lancer(db) {
   return { lancee: true };
 }
 function etat() { return { en_cours: enCours }; }
+// Rattrapage : prestataires dont la dernière vérification n'a pas pu joindre le BODACC ou l'annuaire, revérifiés
+// (au démarrage et chaque jour), sans mail : leurs preuves avaient été gardées, rien de nouveau à signaler.
+async function rattraper(db, deps = {}, { limite = 300 } = {}) {
+  await assurerTables(db.pool);
+  const { rows } = await db.pool.query("SELECT domaine FROM prestataires WHERE ignore_le IS NULL AND erreur ~* '(BODACC|annuaire des entreprises) :' ORDER BY verifie_le NULLS FIRST LIMIT $1", [limite]);
+  if (!rows.length) return { verifies: 0, encore_en_erreur: 0 };
+  const r = await verifier(db, { domaines: rows.map((x) => x.domaine) }, { pause: 2000, ...deps });
+  return { verifies: r.verifies, encore_en_erreur: r.resultats.filter((x) => x.erreur).length };
+}
 // Mail : prestataires déjà connus passés en procédure collective ou fermés à cette vérification.
 async function alerterNouveaux(db, liste) {
   const lignes = [];
@@ -415,6 +446,9 @@ function start(db) {
   const cron = require('node-cron');
   assurerTables(db.pool).catch((e) => console.error('[Prestataires] table :', e.message));
   cron.schedule('7 6 * * 1', () => lancer(db), { timezone: 'Europe/Paris' });
+  const rattrapage = () => { if (enCours) return; rattraper(db).then((r) => { if (r.verifies) console.log(`[Prestataires] rattrapage : ${r.verifies} revérifié(s), ${r.encore_en_erreur} encore en erreur`); }).catch((e) => console.error('[Prestataires] rattrapage :', e.message)); };
+  setTimeout(rattrapage, 3 * 60 * 1000);
+  cron.schedule('43 7 * * *', rattrapage, { timezone: 'Europe/Paris' });
 }
 
-module.exports = { motif, identite, trouvePar, assurerTables, inventaire, verifier, lister, detail, clients, signalPourSite, promouvoir, versCampagne, ficheDuPrestataire, ignorer, lancer, etat, start, preuveBodacc, signauxSite, conclure, annoncesBodacc, estExclu, PRESTATAIRES_EXCLUS };
+module.exports = { motif, identite, trouvePar, getBodacc, rattraper, assurerTables, inventaire, verifier, lister, detail, clients, signalPourSite, promouvoir, versCampagne, ficheDuPrestataire, ignorer, lancer, etat, start, preuveBodacc, signauxSite, conclure, annoncesBodacc, estExclu, PRESTATAIRES_EXCLUS };
