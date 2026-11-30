@@ -1445,7 +1445,8 @@ export const prestatairesAPI = {
   fiche: (d) => apiRequest(`/portefeuille/prestataires/${encodeURIComponent(d)}/fiche`, 'POST', {}),
   ignorer: (d, data) => apiRequest(`/portefeuille/prestataires/${encodeURIComponent(d)}/ignorer`, 'POST', data),
   bodacc: () => apiRequest('/portefeuille/prestataires/bodacc'),
-  releverBodacc: () => apiRequest('/portefeuille/prestataires/bodacc/relever', 'POST', {})
+  releverBodacc: () => apiRequest('/portefeuille/prestataires/bodacc/relever', 'POST', {}),
+  trancherBodacc: (siren, decision, motif) => apiRequest(`/portefeuille/prestataires/bodacc/${encodeURIComponent(siren)}/trancher`, 'POST', { decision, motif })
 };
 
 export const signauxAPI = {

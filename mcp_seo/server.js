@@ -468,9 +468,15 @@ function buildServer() {
   );
   server.tool(
     'lister_agences_bodacc',
-    "Lecture seule. Agences et prestataires web repérés DIRECTEMENT au BODACC chaque matin (procédure collective, radiation ; codes NAF du web), même s'ils n'apparaissent sur aucun site crawlé : nom, ville, activité, dirigeant, événement et date, tribunal, liquidateur ou mandataire quand l'annonce le donne (piste de rachat de clientèle), site retrouvé (et comment), identite du site (statut confirme = SIREN de l'annonce lu sur le site ; a_verifier = trouvé par le nom, SIREN absent, avec une confiance 0-70 ; rejete = autre SIREN lu, homonyme) et nombre de sites clients retenus (page de références ou crédit en retour ; jamais pour un site non confirmé). statut : sans_site, a_verifier, homonyme, site_trouve, clients_trouves.",
+    "Lecture seule. Agences et prestataires web repérés DIRECTEMENT au BODACC chaque matin (procédure collective, radiation ; codes NAF du web), même s'ils n'apparaissent sur aucun site crawlé : nom, ville, activité, dirigeant, événement et date, tribunal, liquidateur ou mandataire quand l'annonce le donne (piste de rachat de clientèle), site retrouvé (et comment), identite du site (statut confirme = SIREN de l'annonce lu sur le site, fait citable ; confirme_registre = adresse du siège et dirigeant du registre lus sur le site ; confirme_manuel = décision manuelle ; a_verifier = trouvé par le nom, rien de sûr, confiance 0-70 ; rejete = autre SIREN lu, ou rejet automatique ou manuel, avec motif) et nombre de sites clients retenus (page de références ou crédit en retour ; jamais pour un site non confirmé). statut : sans_site, a_verifier, homonyme, site_trouve, clients_trouves. Un site a_verifier se tranche avec trancher_site_agence.",
     { statut: z.enum(['sans_site', 'a_verifier', 'homonyme', 'site_trouve', 'clients_trouves']).optional(), limite: z.number().int().optional() },
     async (a) => compactJson(await campagnes('agences-bodacc', a))
+  );
+  server.tool(
+    'trancher_site_agence',
+    "ÉCRITURE (CRM seulement, rien envoyé ; simulation=true par défaut = aperçu). Décision sur le site d'une agence repérée au BODACC et trouvée par son nom (identite.statut a_verifier, ou rejete automatiquement) : avant de trancher, ouvrir le site et chercher le SIREN, l'adresse du siège, le nom du dirigeant, l'activité. decision=confirme : c'est bien son site → son portefeuille est lu (clients cités dans ses références ou qui le créditent) ; le fait BODACC n'est jamais cité dans un email (pas de SIREN lu). decision=rejete : homonyme → clients détachés, hors liste. motif obligatoire pour écrire (ce qui a été vu). Refusé si le SIREN est déjà lu sur le site. La décision est gardée et jamais recontrôlée automatiquement.",
+    { siren: z.string().optional(), domaine: z.string().optional(), decision: z.enum(['confirme', 'rejete']), motif: z.string().optional(), simulation: z.boolean().optional() },
+    async (a) => compactJson(await campagnes('trancher-site-agence', a, 10 * 60 * 1000))
   );
   server.tool(
     'prospects_depuis_prestataire',

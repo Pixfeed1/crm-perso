@@ -58,6 +58,8 @@ const deps = (extra = {}) => ({
   detect: async (l) => l.map((d) => ({ domain: d, analyse_le: new Date().toISOString(), ...(DETECT[d] || { http_status: '0' }) })),
   ip: async (d) => IP[d] || null,
   titulaire: async () => null,
+  parSiren: async () => ({ found: false }),
+  rendu: async () => '',
   ...extra,
 });
 const ANNONCES = [
@@ -97,7 +99,8 @@ test('SIREN lu sur un site : attendu, autre SIREN (hébergeur écarté), SIRET, 
 test('identité du site : jamais confirmée par le nom seul ; confiance d\'après ville, TLD, langue', async () => {
   const x = deps();
   const dy = await B.verifierIdentite({ domaine: 'doubleyou.com', siren: S.doubleyou, nom: 'DOUBLE YOU', code_postal: '92210', ville: 'Saint-Cloud' }, x);
-  assert.deepEqual([dy.statut, dy.confiance, dy.indices], ['a_verifier', 20, ['raison sociale exacte', 'page de mentions légales ou CGV']]);
+  assert.deepEqual([dy.statut, dy.par, dy.confiance, dy.indices], ['rejete', 'auto', 0, ['raison sociale exacte', 'page de mentions légales ou CGV']], 'site espagnol : rejet automatique');
+  assert.match(B.texteIdentite(dy), /^rejet automatique : site ni en français ni avec une adresse en France/);
   const oz = await B.verifierIdentite({ domaine: 'ozmoz.fr', siren: S.ozmoz, nom: 'OZMOZ', code_postal: '59000', ville: 'Lille' }, x);
   assert.deepEqual([oz.statut, oz.confiance, oz.indices], ['a_verifier', 45, ['domaine .fr', 'site en français', 'raison sociale exacte']]);
   assert.match(B.texteIdentite(oz), /^SIREN absent du site, confiance 45\/100 : domaine \.fr, site en français, raison sociale exacte$/);
@@ -153,7 +156,7 @@ test('relevé du 27/11 : homonymes non confirmés, qenvi.com confirmé sans clie
     const ag = Object.fromEntries((await pool.query('SELECT * FROM prestataires_bodacc')).rows.map((a) => [a.nom, a]));
     assert.deepEqual(Object.entries(ag).map(([n, a]) => [n, a.domaine, a.statut, a.identite_statut, a.identite_confiance, a.nb_clients]).sort(), [
       ['CHLOE DOUCET', 'chloedoucet.com', 'homonyme', 'rejete', 0, 0],
-      ['DOUBLE YOU', 'doubleyou.com', 'a_verifier', 'a_verifier', 20, 0],
+      ['DOUBLE YOU', 'doubleyou.com', 'homonyme', 'rejete', 0, 0],
       ['DSJ CONSEIL', 'dsjconseil.fr', 'clients_trouves', 'confirme', 100, 3],
       ['OZMOZ', 'ozmoz.fr', 'a_verifier', 'a_verifier', 45, 0],
       ['QENVI', 'qenvi.com', 'site_trouve', 'confirme', 100, 0],
@@ -179,17 +182,18 @@ test('relevé du 27/11 : homonymes non confirmés, qenvi.com confirmé sans clie
     // Sortie des deux outils du connecteur : identité et confiance, comment chaque client a été trouvé.
     const a = (await C.agencesBodacc(db, {})).agences;
     const parNom = Object.fromEntries(a.map((y) => [y.nom, y]));
-    assert.deepEqual(parNom.OZMOZ.identite, { statut: 'a_verifier', confiance: 45, siren_lu: undefined, page: undefined, autres_siren: undefined, indices: ['domaine .fr', 'site en français', 'raison sociale exacte'] });
+    assert.deepEqual(parNom.OZMOZ.identite, { statut: 'a_verifier', confiance: 45, par: undefined, motif: undefined, registre: undefined, siren_lu: undefined, page: undefined, autres_siren: undefined, indices: ['domaine .fr', 'site en français', 'raison sociale exacte'] });
     assert.equal(parNom['CHLOE DOUCET'].identite.statut, 'rejete');
     assert.deepEqual(parNom['CHLOE DOUCET'].identite.autres_siren, [S.chloeSite]);
     assert.deepEqual([parNom.QENVI.identite.statut, parNom.QENVI.identite.siren_lu, parNom.QENVI.identite.page, parNom.QENVI.sites_clients], ['confirme', S.qenvi, 'https://qenvi.com/mentions-legales', 0]);
-    assert.match(parNom['DOUBLE YOU'].suite, /non confirmé/);
+    assert.match(parNom['DOUBLE YOU'].suite, /rejeté/);
+    assert.match(parNom.OZMOZ.suite, /trancher_site_agence/);
     const liste = (await C.prestataires(db, {})).prestataires;
     assert.deepEqual(liste.map((p) => p.domaine).sort(), ['dsjconseil.fr', 'qenvi.com'], 'sites non confirmés hors liste par défaut');
     assert.deepEqual(liste.find((p) => p.domaine === 'qenvi.com').identite.statut, 'confirme');
     assert.equal(liste.find((p) => p.domaine === 'qenvi.com').sites_clients, 0);
     const oz = (await C.prestataires(db, { statut: 'a_verifier' })).prestataires;
-    assert.deepEqual(oz.map((p) => [p.domaine, p.identite.statut, p.identite.confiance, p.citable_dans_un_email, p.sites_clients]).sort(), [['doubleyou.com', 'a_verifier', 20, false, 0], ['ozmoz.fr', 'a_verifier', 45, false, 0]]);
+    assert.deepEqual(oz.map((p) => [p.domaine, p.identite.statut, p.identite.confiance, p.citable_dans_un_email, p.sites_clients]).sort(), [['ozmoz.fr', 'a_verifier', 45, false, 0]]);
     assert.equal(oz.find((p) => p.domaine === 'ozmoz.fr').motif, 'site trouvé par le nom, SIREN absent du site (confiance 45/100)');
     const dsj = await C.prestataires(db, { domaine: 'dsjconseil.fr' });
     assert.deepEqual([dsj.identite.statut, dsj.citable_dans_un_email, dsj.sites_clients], ['confirme', true, 3]);
@@ -242,7 +246,7 @@ test('données existantes : sites trouvés par le nom recontrôlés, anciens por
     await pool.query("INSERT INTO leads (name, company, crawl_result_id, prestataire) VALUES ('Qenvi Robotics', 'qenvirobotics.com', $1, 'qenvi.com')", [lead]);
 
     const r = await B.controlerIdentites(db, deps());
-    assert.deepEqual([r.confirmes, r.a_verifier.sort(), r.homonymes], [[], ['doubleyou.com', 'ozmoz.fr'], ['chloedoucet.com']]);
+    assert.deepEqual([r.confirmes, r.a_verifier.sort(), r.homonymes.sort()], [[], ['ozmoz.fr'], ['chloedoucet.com', 'doubleyou.com']]);
     assert.deepEqual(r.portefeuilles_revus.map((p) => [p.domaine, p.retenus.length]).sort(), [['dsjconseil.fr', 3], ['qenvi.com', 0]]);
     for (const d of ['doubleyou.com', 'ozmoz.fr', 'chloedoucet.com']) {
       const p = await P.detail(db, d);

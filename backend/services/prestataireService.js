@@ -71,7 +71,9 @@ async function assurerTables(q) {
     ALTER TABLE prestataires ADD COLUMN IF NOT EXISTS identite_confiance INTEGER;
     ALTER TABLE prestataires ADD COLUMN IF NOT EXISTS identite JSONB;
     ALTER TABLE prestataires ADD COLUMN IF NOT EXISTS identite_indices TEXT;
-    ALTER TABLE prestataires ADD COLUMN IF NOT EXISTS portefeuille_le TIMESTAMPTZ;`);
+    ALTER TABLE prestataires ADD COLUMN IF NOT EXISTS portefeuille_le TIMESTAMPTZ;
+    ALTER TABLE prestataires ADD COLUMN IF NOT EXISTS identite_version INTEGER;`);
+  await require('./bodaccLocal').assurerTables(q);   // annonces BODACC gardées pour les SIREN suivis
 }
 
 // ---------- inventaire : les prestataires crédités dans les crawls et les fiches ----------
@@ -125,13 +127,16 @@ async function clients(db, domaine) {
 function identite(p) {
   const d = p.identite || {};
   if (p.siren_source === 'mentions légales du site') return { statut: 'confirme', confiance: 100, siren_lu: p.siren || undefined, page: d.siren_page || undefined, source: p.siren_source };
-  if (p.identite_statut) return { statut: p.identite_statut, confiance: p.identite_confiance, siren_lu: d.siren_lu || undefined, autres_siren: (d.autres_siren || []).length ? d.autres_siren : undefined, indices: d.indices || [], source: p.siren_source || undefined, detail: p.identite_indices || undefined };
+  if (p.identite_statut) {
+    return { statut: p.identite_statut, confiance: p.identite_confiance, par: d.par || undefined, motif: d.motif || undefined, auteur: d.auteur || undefined, registre: d.registre || undefined,
+      siren_lu: d.siren_lu || undefined, autres_siren: (d.autres_siren || []).length ? d.autres_siren : undefined, indices: d.indices || [], source: p.siren_source || undefined, detail: p.identite_indices || undefined };
+  }
   if (p.statut === 'homonyme') return { statut: 'rejete', confiance: 0, source: p.siren_source || undefined, detail: p.identite_indices || undefined };
   return { statut: 'a_verifier', confiance: null, source: p.siren_source || undefined, detail: p.siren ? 'SIREN non lu sur le site du prestataire' : 'SIREN introuvable' };
 }
 // Pourquoi un prestataire est « à vérifier » : activité probablement reprise (fermé au registre, site à jour).
 function motif(p) {
-  if (p.identite_statut === 'rejete') return 'homonyme : un autre SIREN figure sur ce site';
+  if (p.identite_statut === 'rejete') return (p.identite && p.identite.motif) || 'homonyme : un autre SIREN figure sur ce site';
   if (p.statut === 'homonyme') return 'homonyme probable : site trouvé par le nom sans indices suffisants';
   if (p.identite_statut === 'a_verifier') return `site trouvé par le nom, SIREN absent du site (confiance ${p.identite_confiance}/100)`;
   if (p.statut !== 'a_verifier') return null;
@@ -274,10 +279,11 @@ async function verifier(db, { domaines = null, limite = 200, pas_depuis: depuis 
     if (siren) {
       try {
         const limiteDate = new Date(maintenant.getTime() - MOIS_BODACC * 30.5 * 86400000).toISOString().slice(0, 10);
-        if (refusBodacc >= 3) throw new Error('indisponible (3 échecs de suite), non interrogé');
-        const annonces = await x.bodacc(siren).catch((e) => { refusBodacc++; throw e; });
-        refusBodacc = 0;
-        for (const a of annonces) {
+        // Annonces gardées dans le CRM si le SIREN est à jour (aucun appel) ; sinon une interrogation du BODACC.
+        const r = await require('./bodaccLocal').annoncesDe(db, siren, { fetch: x.bodacc, maintenant, apiPermise: refusBodacc < 3 })
+          .catch((e) => { if (e.api && refusBodacc < 3) refusBodacc++; throw e; });
+        if (r.source === 'bodacc') refusBodacc = 0;
+        for (const a of r.annonces) {
           const pr = preuveBodacc(a);
           if (pr && (!pr.date || pr.date >= limiteDate)) preuves.push(pr);
         }
@@ -442,13 +448,26 @@ async function alerterNouveaux(db, liste) {
   const texte = `${liste.length} prestataire(s) crédité(s) sur vos sites crawlés vien(nen)t de passer en difficulté :\n\n${lignes.join('\n')}\n\nÀ suivre dans le CRM : Portefeuille > Signaux > Prestataires en difficulté.`;
   await mail.sendEmail({ to, subject: `Prestataires en difficulté : ${liste.length} nouveau(x)`, text: texte, html: `<div style="font-family:sans-serif;font-size:15px;line-height:1.6;white-space:pre-line">${texte.replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]))}</div>` });
 }
+// Suivi BODACC en tâche de fond : historique des SIREN pas encore suivis, par petits lots (jamais pendant la
+// vérification complète).
+let suiviEnCours = false;
+async function suivreBodacc(db, deps = {}, opts = {}) {
+  if (suiviEnCours || enCours) return { deja: true };
+  suiviEnCours = true;
+  try { const x = D(deps); return await require('./bodaccLocal').suivre(db, { fetch: x.bodacc, maintenant: x.maintenant, ...opts }); }
+  finally { suiviEnCours = false; }
+}
 function start(db) {
   const cron = require('node-cron');
   assurerTables(db.pool).catch((e) => console.error('[Prestataires] table :', e.message));
-  cron.schedule('7 6 * * 1', () => lancer(db), { timezone: 'Europe/Paris' });
+  // Lundi 7 h 07 : après le relevé BODACC de 6 h 37 (la veille est alors relevée : annonces lues dans le CRM).
+  cron.schedule('7 7 * * 1', () => lancer(db), { timezone: 'Europe/Paris' });
+  const suivi = () => suivreBodacc(db).then((r) => { if (r.suivis || r.echecs) console.log(`[Prestataires] suivi BODACC : ${r.suivis} SIREN suivi(s)${r.echecs ? `, ${r.echecs} échec(s) (${r.erreur})` : ''}`); }).catch((e) => console.error('[Prestataires] suivi BODACC :', e.message));
+  setTimeout(suivi, 6 * 60 * 1000);
+  cron.schedule('*/20 * * * *', suivi, { timezone: 'Europe/Paris' });
   const rattrapage = () => { if (enCours) return; rattraper(db).then((r) => { if (r.verifies) console.log(`[Prestataires] rattrapage : ${r.verifies} revérifié(s), ${r.encore_en_erreur} encore en erreur`); }).catch((e) => console.error('[Prestataires] rattrapage :', e.message)); };
   setTimeout(rattrapage, 3 * 60 * 1000);
   cron.schedule('43 7 * * *', rattrapage, { timezone: 'Europe/Paris' });
 }
 
-module.exports = { motif, identite, trouvePar, getBodacc, rattraper, assurerTables, inventaire, verifier, lister, detail, clients, signalPourSite, promouvoir, versCampagne, ficheDuPrestataire, ignorer, lancer, etat, start, preuveBodacc, signauxSite, conclure, annoncesBodacc, estExclu, PRESTATAIRES_EXCLUS };
+module.exports = { motif, identite, trouvePar, getBodacc, rattraper, suivreBodacc, assurerTables, inventaire, verifier, lister, detail, clients, signalPourSite, promouvoir, versCampagne, ficheDuPrestataire, ignorer, lancer, etat, start, preuveBodacc, signauxSite, conclure, annoncesBodacc, estExclu, PRESTATAIRES_EXCLUS };

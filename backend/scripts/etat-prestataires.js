@@ -19,7 +19,7 @@ const arg = (n) => { const i = process.argv.indexOf(n); return i > 0 ? process.a
     const B = require('../services/prestatairesBodacc');
     const r = await B.controlerIdentites(db, {}, { limite: 500, portefeuilles: 100 });
     console.log(`Identités contrôlées : ${r.controles.length} (${r.confirmes.length} confirmée(s), ${r.a_verifier.length} à vérifier, ${r.homonymes.length} homonyme(s))`);
-    for (const c of r.controles) console.log(`  ${c.domaine} : ${{ confirme: 'CONFIRMÉ (SIREN lu sur le site)', a_verifier: `À VÉRIFIER (SIREN absent, confiance ${c.confiance}/100)`, rejete: 'HOMONYME (autre SIREN lu)' }[c.statut]}${c.indices.length ? ` · ${c.indices.join(', ')}` : ''}`);
+    for (const c of r.controles) console.log(`  ${c.domaine} : ${{ confirme: 'CONFIRMÉ (SIREN lu sur le site)', confirme_registre: `CONFIRMÉ PAR LE REGISTRE (${c.registre ? `${c.registre.adresse} ; ${c.registre.dirigeant}` : ''})`, a_verifier: `À VÉRIFIER (SIREN absent, confiance ${c.confiance}/100)`, rejete: c.motif ? `REJETÉ (${c.motif})` : 'HOMONYME (autre SIREN lu)' }[c.statut]}${c.indices.length ? ` · ${c.indices.join(', ')}` : ''}`);
     console.log(`Faux clients (grands domaines, institutions, plateformes) détachés : ${r.faux_clients_detaches}`);
     console.log(`Portefeuilles relus avec les nouvelles règles : ${r.portefeuilles_revus.length}`);
     for (const p of r.portefeuilles_revus) console.log(`  ${p.domaine} : ${p.erreur || `${p.retenus.length} client(s) retenu(s), ${p.detaches} détaché(s)${p.ecartes.length ? ` · écartés : ${p.ecartes.slice(0, 12).map((e) => `${e.domaine} (${e.raison})`).join(', ')}` : ''}`}`);
@@ -44,6 +44,8 @@ const arg = (n) => { const i = process.argv.indexOf(n); return i > 0 ? process.a
     for (;;) { const r = await P.verifier(db, { limite: 100, pas_depuis: debut, surAvancee }); if (r.verifies < 100) break; }
     console.log(`Vérification terminée : ${n} prestataire(s).`);
   }
+  const loc = await require('../services/bodaccLocal').etat(db);
+  console.log(`BODACC gardé dans le CRM : ${loc.sirens_suivis} SIREN suivi(s), ${loc.annonces_gardees} annonce(s), ${loc.jours_releves} jour(s) relevé(s)${loc.dernier_jour_releve ? ` (dernier : ${fmt(loc.dernier_jour_releve)})` : ''}`);
   const l = await P.lister(db, { gravite_min: 0 });
   const t = l.totaux;
   console.log(`\n${t.procedure || 0} en procédure · ${t.ferme || 0} fermés · ${t.abandon || 0} indices · ${t.actif || 0} sans problème · ${t.a_verifier || 0} à vérifier`);
@@ -57,7 +59,8 @@ const arg = (n) => { const i = process.argv.indexOf(n); return i > 0 ? process.a
     'En procédure': (p) => p.statut === 'procedure',
     'Fermés': (p) => p.statut === 'ferme',
     'À vérifier (fermés selon les registres, site actif)': (p) => p.statut === 'a_verifier' && p.identite.statut === 'confirme' && p.verifie_le,
-    'Site trouvé par le nom, SIREN absent du site (BODACC, non confirmé)': (p) => p.identite.statut === 'a_verifier' && p.identite_statut === 'a_verifier',
+    'Site trouvé par le nom, SIREN absent du site (BODACC, non confirmé : à trancher)': (p) => p.identite.statut === 'a_verifier' && p.identite_statut === 'a_verifier',
+    'Confirmés par le registre ou à la main (portefeuille lu, jamais cités)': (p) => ['confirme_registre', 'confirme_manuel'].includes(p.identite_statut),
   };
   for (const [titre, f] of Object.entries(groupes)) {
     const liste = l.prestataires.filter(f);

@@ -107,8 +107,20 @@ function Ligne({ p, campagnes, onChange }) {
 function AgencesBodacc() {
   const { toast } = useToast();
   const [d, setD] = useState(null);
+  const [busy, setBusy] = useState('');
   const charger = useCallback(() => prestatairesAPI.bodacc().then(setD).catch(() => setD({ agences: [], derniers_jours: [] })), []);
   useEffect(() => { charger(); }, [charger]);
+  // Site trouvé par le nom, non confirmé : décision manuelle (confirmé → portefeuille lu ; rejeté → homonyme).
+  const trancher = async (a, decision) => {
+    const motif = window.prompt(decision === 'confirme' ? `Pourquoi ${a.domaine} est-il bien le site de ${a.nom} ? (facultatif)` : `Pourquoi ${a.domaine} n'est-il pas le site de ${a.nom} ? (facultatif)`, '');
+    if (motif === null) return;
+    setBusy(`${a.siren}-${decision}`);
+    try {
+      await prestatairesAPI.trancherBodacc(a.siren, decision, motif || null);
+      toast.success(decision === 'confirme' ? `${a.domaine} confirmé : lecture de son portefeuille en cours` : `${a.domaine} rejeté`);
+      charger(); setTimeout(charger, 60000);
+    } catch (e) { toast.error(e.message || 'Échec'); } finally { setBusy(''); }
+  };
   if (!d) return null;
   const dernier = d.derniers_jours && d.derniers_jours[0];
   return (
@@ -133,8 +145,17 @@ function AgencesBodacc() {
             {a.url && <a href={a.url} target="_blank" rel="noreferrer" className="ml-2 text-accent inline-flex items-center gap-1">annonce <FiExternalLink size={11} /></a>}
           </div>
           <div className="text-xs text-text-muted mt-0.5">{!a.domaine ? 'Site non trouvé d\'après son nom'
-            : a.identite_statut && a.identite_statut !== 'confirme' ? `Site ${a.domaine} à vérifier : ${a.identite_statut === 'rejete' ? 'un autre SIREN figure sur ce site (homonyme)' : `SIREN absent du site, confiance ${a.identite_confiance}/100`} · clients non recherchés`
-              : `Site ${a.domaine} (SIREN lu sur le site) · ${a.nb_clients} site(s) client(s) retenu(s) : voir la liste ci-dessous`}</div>
+            : a.identite_statut === 'confirme_registre' ? `Site ${a.domaine} (adresse du siège et dirigeant lus sur le site ; jamais cité dans un email) · ${a.nb_clients} site(s) client(s) retenu(s)`
+              : a.identite_statut === 'confirme_manuel' ? `Site ${a.domaine} (confirmé à la main ; jamais cité dans un email) · ${a.nb_clients} site(s) client(s) retenu(s)`
+                : a.identite_statut && a.identite_statut !== 'confirme' ? `Site ${a.domaine} ${a.identite_statut === 'rejete' ? `rejeté : ${(a.identite && a.identite.motif) || 'un autre SIREN figure sur ce site (homonyme)'}` : `à vérifier : SIREN absent du site, confiance ${a.identite_confiance}/100${a.identite && a.identite.indices && a.identite.indices.length ? ` (${a.identite.indices.join(', ')})` : ''}`} · clients non recherchés`
+                  : `Site ${a.domaine} (SIREN lu sur le site) · ${a.nb_clients} site(s) client(s) retenu(s) : voir la liste ci-dessous`}</div>
+          {a.domaine && ['a_verifier', 'rejete'].includes(a.identite_statut) && !(a.identite && a.identite.par === 'manuel') && (
+            <div className="flex items-center gap-2 mt-1.5 flex-wrap">
+              <a href={`https://${a.domaine}/`} target="_blank" rel="noreferrer" className="text-xs text-accent inline-flex items-center gap-1">ouvrir {a.domaine} <FiExternalLink size={11} /></a>
+              <button onClick={() => trancher(a, 'confirme')} disabled={!!busy} className={`${bouton} bg-success-bg text-success-text`}>C'est bien eux</button>
+              <button onClick={() => trancher(a, 'rejete')} disabled={!!busy} className={`${bouton} bg-surface-strong text-text-primary`}>Ce n'est pas eux</button>
+            </div>
+          )}
         </div>
       ))}
     </div>

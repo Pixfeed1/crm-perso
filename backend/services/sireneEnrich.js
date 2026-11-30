@@ -56,6 +56,9 @@ function parseCompany(company) {
     dirigeant_prenom: dirigeantParts(company.dirigeants).prenom,
     effectif: trancheEffectif(company.tranche_effectif_salarie),
     adresse: formatAddress(company.siege),
+    // Siège en morceaux : reconnaître l'adresse écrite sur un site (« 12, avenue de la République »).
+    voie_numero: company.siege?.numero_voie || null,
+    voie_libelle: company.siege?.libelle_voie || null,
     code_postal: company.siege?.code_postal || null,
     ville: company.siege?.libelle_commune || null,
     date_creation: company.date_creation || company.siege?.date_creation || null, // immatriculation (signaux : âge de l'entreprise)

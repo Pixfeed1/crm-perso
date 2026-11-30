@@ -191,7 +191,7 @@ async function prestataires(db, { domaine = null, gravite_min = null, statut = n
   const l = await P().lister(db, { gravite_min, statut });
   return {
     totaux: l.totaux,
-    note: 'identite.statut : confirme (SIREN lu sur le site du prestataire), a_verifier (site trouvé par le nom, SIREN absent : confiance 0-70, jamais confirmé par le nom seul), rejete (autre SIREN lu : homonyme). a_verifier et rejete : hors liste par défaut (gravite_min=0 ou statut pour les voir), jamais de portefeuille. sites_clients : clients retenus seulement (page de références ou crédit en retour).',
+    note: 'identite.statut : confirme (SIREN lu sur le site du prestataire), confirme_registre (adresse du siège et dirigeant lus sur le site) ou confirme_manuel (décision manuelle) : portefeuille lu, jamais cité ; a_verifier (site trouvé par le nom, SIREN absent : confiance 0-70, jamais confirmé par le nom seul), rejete (autre SIREN lu : homonyme). a_verifier et rejete : hors liste par défaut (gravite_min=0 ou statut pour les voir), jamais de portefeuille. sites_clients : clients retenus seulement (page de références ou crédit en retour).',
     prestataires: l.prestataires.map((p) => ({ domaine: p.domaine, nom: p.nom || undefined, siren: p.siren || undefined, identite: p.identite, statut: p.statut, motif: p.motif || undefined, gravite: p.gravite, citable_dans_un_email: p.identite.statut === 'confirme' && p.gravite >= 2, preuve: (p.preuves || [])[0], sites_clients: p.nb_clients, verifie_le: p.verifie_le })),
   };
 }
@@ -203,13 +203,19 @@ async function agencesBodacc(db, { statut = null, limite = 50 } = {}) {
     if (!a.domaine) return undefined;
     const d = a.identite || {};
     const statut = a.identite_statut || (/^SIREN lu sur le site/.test(a.domaine_source || '') ? 'confirme' : a.statut === 'homonyme' ? 'rejete' : 'a_verifier');
-    return { statut, confiance: a.identite_confiance ?? (statut === 'confirme' ? 100 : statut === 'rejete' ? 0 : null), siren_lu: d.siren_lu || (statut === 'confirme' ? a.siren : undefined), page: d.siren_page || undefined, autres_siren: (d.autres_siren || []).length ? d.autres_siren : undefined, indices: d.indices && d.indices.length ? d.indices : undefined };
+    return { statut, confiance: a.identite_confiance ?? (statut === 'confirme' ? 100 : statut === 'rejete' ? 0 : null), par: d.par || undefined, motif: d.motif || undefined, registre: d.registre || undefined, siren_lu: d.siren_lu || (statut === 'confirme' ? a.siren : undefined), page: d.siren_page || undefined, autres_siren: (d.autres_siren || []).length ? d.autres_siren : undefined, indices: d.indices && d.indices.length ? d.indices : undefined };
   };
   return {
     derniers_jours: r.derniers_jours,
-    note: 'identite.statut : confirme (SIREN de l\'annonce lu sur le site), a_verifier (site trouvé par le nom, SIREN absent : confiance 0-70, clients non recherchés), rejete (autre SIREN lu sur le site : homonyme). sites_clients : clients retenus seulement.',
-    agences: r.agences.map((a) => { const i = idt(a); return { siren: a.siren, nom: a.nom, ville: a.ville, code_postal: a.code_postal, activite: a.naf_libelle, dirigeant: a.dirigeant || undefined, evenement: a.nature, famille: a.famille, bodacc_du: a.date_parution, tribunal: a.tribunal, liquidateur: a.liquidateur || undefined, annonce: a.url, statut: a.statut, site: a.domaine || undefined, site_trouve_par: a.domaine_source || undefined, identite: i, sites_clients: a.nb_clients, suite: i && i.statut === 'confirme' ? 'lister_prestataires_signal avec ce domaine pour les sites clients, puis prospects_depuis_prestataire' : i ? 'site non confirmé : vérifier à la main avant tout usage' : undefined }; }),
+    note: 'identite.statut : confirme (SIREN de l\'annonce lu sur le site : fait citable), confirme_registre (adresse du siège et dirigeant du registre lus sur le site), confirme_manuel (décision manuelle), a_verifier (site trouvé par le nom, rien de sûr : confiance 0-70, clients non recherchés ; à trancher avec trancher_site_agence après avoir ouvert le site), rejete (autre SIREN lu, rejet automatique ou manuel : motif). confirme_registre et confirme_manuel : portefeuille lu, jamais cité dans un email. sites_clients : clients retenus seulement.',
+    agences: r.agences.map((a) => { const i = idt(a); return { siren: a.siren, nom: a.nom, ville: a.ville, code_postal: a.code_postal, activite: a.naf_libelle, dirigeant: a.dirigeant || undefined, evenement: a.nature, famille: a.famille, bodacc_du: a.date_parution, tribunal: a.tribunal, liquidateur: a.liquidateur || undefined, annonce: a.url, statut: a.statut, site: a.domaine || undefined, site_trouve_par: a.domaine_source || undefined, identite: i, sites_clients: a.nb_clients, suite: i && /^confirme/.test(i.statut) ? 'lister_prestataires_signal avec ce domaine pour les sites clients, puis prospects_depuis_prestataire' : i && i.statut === 'a_verifier' ? 'site non confirmé : ouvrir le site, puis trancher_site_agence (confirme ou rejete)' : i ? 'site rejeté' : undefined }; }),
   };
+}
+// Décision sur le site d'une agence trouvée par le nom : simulation par défaut (aperçu), simulation=false pour écrire.
+async function trancherSiteAgence(db, { siren = null, domaine = null, decision, motif = null, simulation = true } = {}) {
+  if (!siren && !domaine) throw err(400, 'siren ou domaine requis');
+  if (!motif && simulation === false) throw err(400, 'motif requis : ce qui a été vu sur le site (une phrase)');
+  return require('./prestatairesBodacc').trancher(db, { siren, domaine, decision, motif, auteur: 'Claude (connecteur)', simulation: simulation !== false, attendre: true });
 }
 const prestataireCampagne = (db, { domaine, id: cid }) => P().versCampagne(db, domaine, id(cid));
 // Revérifier un prestataire maintenant (BODACC, SIRENE, son site) ; renvoie le nouveau statut et ses preuves.
@@ -265,4 +271,4 @@ async function reglesReddit(db) {
   };
 }
 
-module.exports = { agencesBodacc, annoncesReddit, marquerReddit, reglesReddit, marches, marcheSuivre, prestataires, prestataireProspects, prestataireCampagne, prestataireVerifier, prestataireFiche, prestataireIgnorer, lister, lire, ligne, prospects, crawls, creer, modifier, ajouter, modifierLigne, regenerer, reanalyser, reprendre, testAb, piloter, boiteReception };
+module.exports = { agencesBodacc, trancherSiteAgence, annoncesReddit, marquerReddit, reglesReddit, marches, marcheSuivre, prestataires, prestataireProspects, prestataireCampagne, prestataireVerifier, prestataireFiche, prestataireIgnorer, lister, lire, ligne, prospects, crawls, creer, modifier, ajouter, modifierLigne, regenerer, reanalyser, reprendre, testAb, piloter, boiteReception };

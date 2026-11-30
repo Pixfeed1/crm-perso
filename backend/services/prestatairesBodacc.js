@@ -252,6 +252,7 @@ async function trierClients(agence, candidats, x) {
 // Hors SIREN, un score de confiance (0 à 70) sert à trier, jamais à confirmer.
 const texteDe = (html) => String(html || '').replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/&nbsp;|&#160;/g, ' ').replace(/\s+/g, ' ');
 const MOTS_FR = /\b(le|la|les|des|et|est|pour|vous|nous|une|sur|avec|dans|qui|votre|notre|accueil|mentions)\b/gi;
+const CP_FR = /\b(?:0[1-9]|[1-8]\d|9[0-5]|97[1-6])\d{3}\b/;
 const MOTS_EN = /\b(the|and|for|you|with|our|is|are|of|to|your|home|about|contact us)\b/gi;
 const PAGES_LEGALES = /mentions|l[ée]gal|cgv|cgu|conditions[- _]g[ée]n[ée]rales|conditions[- _]d|imprint|impressum|terms/i;
 const SIREN_CONTEXTE = /siren|siret|rcs|r\.\s?c\.\s?s|registre du commerce|immatricul|tva|identification/i;
@@ -278,28 +279,125 @@ function sirensLus(texte, attendu) {
   }
   return { trouve, autres: [...autres] };
 }
-async function verifierIdentite({ domaine, siren, nom, code_postal: cp = null, ville = null }, x) {
+// Numéros déclarés dans les données structurées (JSON-LD : taxID, vatID, identifier…), retirées du texte lu.
+function sirensStructures(html, attendu) {
+  const t = [...String(html || '').matchAll(/"(?:taxID|vatID|identifier|siren|siret|leiCode)"\s*:\s*"([^"]{9,30})"/gi)].map((m) => m[1]).join(' · SIREN ');
+  return t ? sirensLus(`SIREN ${t}`, attendu) : { trouve: false, autres: [] };
+}
+// Pages légales listées dans le plan du site (sitemap.xml, sitemap d'index suivi sur 3 sous-plans au plus).
+async function pagesDuPlan(base, hote, x) {
+  const locs = (xml) => [...String(xml || '').matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)].map((m) => m[1].replace(/&amp;/g, '&'));
+  let xml = await x.page(`${base}sitemap.xml`).catch(() => '');
+  if (!/<(urlset|sitemapindex)\b/i.test(xml)) xml = await x.page(`${base}wp-sitemap.xml`).catch(() => '');
+  if (!/<(urlset|sitemapindex)\b/i.test(xml)) return [];
+  let urls = locs(xml);
+  if (/<sitemapindex\b/i.test(xml)) {
+    const sous = urls.sort((a, b) => Number(/page/i.test(b)) - Number(/page/i.test(a))).slice(0, 3);
+    urls = [];
+    for (const u of sous) urls.push(...locs(await x.page(u).catch(() => '')));
+  }
+  return urls.filter((u) => { try { const v = new URL(u); return hoteNu(v.hostname) === hote && PAGES_LEGALES.test(decodeURIComponent(v.pathname)); } catch { return false; } });
+}
+// Page construite par JavaScript (texte presque vide, application) : à afficher dans Chrome pour la lire.
+const pageScript = (html) => !!html && (texteDe(html).trim().length < 400 || /<noscript|__NEXT_DATA__|__NUXT__|id=["'](root|app|__nuxt)["']|ng-version/i.test(html));
+// Chrome du serveur (celui des PDF), bac à sable actif : la page est affichée, images et médias bloqués.
+let renduSignale = false;
+async function renduDefaut(url) {
+  const chrome = require('./pdfService').getChromePath ? require('./pdfService').getChromePath() : null;
+  if (!chrome) return '';
+  const navigateur = await require('puppeteer-core').launch({ executablePath: chrome, headless: true, args: ['--disable-dev-shm-usage', '--disable-gpu', '--no-first-run'] })
+    .catch((e) => { if (!renduSignale) { renduSignale = true; console.error('[Prestataires BODACC] Chrome (bac à sable) indisponible, pages construites en JavaScript non lues :', String(e.message).split('\n')[0]); } return null; });
+  if (!navigateur) return '';
+  try {
+    const page = await navigateur.newPage();
+    await page.setRequestInterception(true);
+    page.on('request', (r) => (['image', 'media', 'font'].includes(r.resourceType()) ? r.abort() : r.continue()));
+    await page.goto(url, { waitUntil: 'networkidle2', timeout: 25000 });
+    return await page.content();
+  } catch { return ''; } finally { await navigateur.close().catch(() => {}); }
+}
+
+// Registre (annuaire des entreprises) : adresse du siège et dirigeant écrits sur le site ?
+const echapper = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function lireRegistre(t, registre) {
+  if (!registre) return { adresse: null, personne: null };
+  const cp = String(registre.code_postal || '').replace(/\D/g, '');
+  const voie = fold(registre.voie_libelle || '');
+  const num = String(registre.voie_numero || '').replace(/\D/g, '');
+  let adresse = null;
+  if (cp.length === 5 && new RegExp(`\\b${cp}\\b`).test(t) && voie.length >= 4) {
+    const re = num ? new RegExp(`\\b${num}\\b(?: [a-z]+){0,3} ${echapper(voie)}\\b`) : (voie.length >= 8 ? new RegExp(`\\b${echapper(voie)}\\b`) : null);
+    if (re && re.test(t)) adresse = `${num ? `${num} ` : ''}${registre.voie_libelle.toLowerCase()}, ${cp}`;
+  }
+  // Dirigeant (personne physique), ou l'entrepreneur lui-même (entreprise individuelle : son nom est la raison sociale).
+  const paires = [];
+  if (registre.dirigeant_nom && registre.dirigeant_prenom) paires.push([fold(registre.dirigeant_prenom), fold(registre.dirigeant_nom)]);
+  if (/^1/.test(String(registre.nature_juridique || ''))) {
+    const mots = fold(String(registre.raison_sociale || '').replace(/\(.*?\)/g, '')).split(' ').filter(Boolean);
+    if (mots.length >= 2) paires.push([mots[0], mots.slice(1).join(' ')], [mots[mots.length - 1], mots.slice(0, -1).join(' ')]);
+  }
+  let personne = null;
+  for (const [p, n] of paires) {
+    if (!p || n.length < 2) continue;
+    if (` ${t} `.includes(` ${p} ${n} `) || ` ${t} `.includes(` ${n} ${p} `)) { personne = `${p} ${n}`; break; }
+  }
+  return { adresse, personne };
+}
+
+/**
+ * Identité d'un site trouvé par le nom. Pages lues : accueil, liens légaux, sinon plan du site, sinon adresses
+ * courantes ; une page construite par JavaScript est affichée dans Chrome (une par site). Statuts :
+ * - confirme : SIREN de l'annonce lu (texte ou données structurées) ;
+ * - confirme_registre : sans SIREN, adresse du siège ET dirigeant (ou entrepreneur) lus sur le site ;
+ * - rejete : autre SIREN lu, ou rejet automatique (ni en français ni d'adresse en France, rien du registre) ;
+ * - a_verifier : le reste, avec une confiance 0-70.
+ */
+async function verifierIdentite({ domaine, siren, nom, code_postal: cp = null, ville = null, registre = null }, x) {
   const base = `https://${domaine}/`;
+  const hote = hoteNu(domaine);
   const accueil = await x.page(base).catch(() => '');
   const legales = [];
   for (const l of hrefs(accueil)) {
     let u; try { u = new URL(l.href, base); } catch { continue; }
-    if (hoteNu(u.hostname) === hoteNu(domaine) && u.href !== base && PAGES_LEGALES.test(`${u.pathname} ${l.texte}`) && !legales.includes(u.href)) legales.push(u.href);
+    if (hoteNu(u.hostname) === hote && u.href !== base && PAGES_LEGALES.test(`${u.pathname} ${l.texte}`) && !legales.includes(u.href)) legales.push(u.href);
   }
-  if (accueil && !legales.length) legales.push(`${base}mentions-legales/`);   // lien absent : adresse la plus courante
   const lues = [{ url: base, html: accueil }];
   for (const u of legales.slice(0, 3)) lues.push({ url: u, html: await x.page(u).catch(() => '') });
+  let source = legales.length ? 'lien' : null;
+  if (accueil && !lues.slice(1).some((p) => p.html)) {
+    const plan = (await pagesDuPlan(base, hote, x).catch(() => [])).filter((u) => !legales.includes(u)).slice(0, 2);
+    for (const u of plan) lues.push({ url: u, html: await x.page(u).catch(() => '') });
+    if (plan.length) source = 'plan du site';
+  }
+  if (accueil && !lues.slice(1).some((p) => p.html)) {
+    for (const chemin of ['mentions-legales', 'mentions-legales/', 'legal', 'cgv']) {
+      const html = await x.page(`${base}${chemin}`).catch(() => '');
+      if (html && html !== accueil) { lues.push({ url: `${base}${chemin}`, html }); source = 'adresse courante'; break; }
+    }
+  }
   let sirenPage = null;
   const autres = new Set();
-  for (const p of lues) {
-    const r = sirensLus(texteDe(p.html), siren);
-    if (r.trouve && !sirenPage) sirenPage = p.url;
-    r.autres.forEach((s) => autres.add(s));
+  const lire = (p) => {
+    for (const r of [sirensLus(texteDe(p.html), siren), sirensStructures(p.html, siren)]) {
+      if (r.trouve && !sirenPage) sirenPage = p.url;
+      r.autres.forEach((s) => autres.add(s));
+    }
+  };
+  lues.forEach(lire);
+  // Rien lu : la page légale (sinon l'accueil) est peut-être construite par JavaScript → affichée dans Chrome.
+  if (!sirenPage && !autres.size && x.rendu) {
+    const cible = lues.slice(1).find((p) => p.html && pageScript(p.html)) || (pageScript(accueil) ? lues[0] : null);
+    if (cible) {
+      const html = await x.rendu(cible.url).catch(() => '');
+      if (html) { const p = { url: cible.url, html, rendu: true }; lues.push(p); lire(p); }
+    }
   }
   const pageLegale = lues.slice(1).find((p) => p.html) || null;
   const texte = texteDe(lues.map((p) => p.html).join(' ')), t = fold(texte);
   const fr = (texte.match(MOTS_FR) || []).length, en = (texte.match(MOTS_EN) || []).length;
   const francais = /<html[^>]*\blang\s*=\s*["']?fr/i.test(accueil) || (fr >= 15 && fr > en * 1.5);
+  const adresseFrance = CP_FR.test(texte) && /\bfrance\b|\+33|\b0[1-9](?:[ .]?\d{2}){4}\b/i.test(texte);
+  const reg = lireRegistre(t, registre);
   const indices = [];
   let score = 0;
   const cpN = String(cp || '').replace(/\D/g, '');
@@ -311,19 +409,33 @@ async function verifierIdentite({ domaine, siren, nom, code_postal: cp = null, v
   const nomExact = fold(nom);
   if (nomExact.length >= 4 && ` ${t} `.includes(` ${nomExact} `)) { indices.push('raison sociale exacte'); score += 10; }
   if (pageLegale) { indices.push('page de mentions légales ou CGV'); score += 10; }
-  const statut = sirenPage ? 'confirme' : autres.size ? 'rejete' : 'a_verifier';
+  if (reg.adresse) { indices.push(`adresse du siège (${reg.adresse})`); score += 20; }
+  if (reg.personne) { indices.push(`dirigeant nommé (${reg.personne})`); score += 20; }
+  let statut = sirenPage ? 'confirme' : autres.size ? 'rejete' : reg.adresse && reg.personne ? 'confirme_registre' : 'a_verifier';
+  let motif = null;
+  if (statut === 'a_verifier' && accueil && !francais && !adresseFrance && !reg.adresse && !reg.personne) {
+    statut = 'rejete';
+    motif = 'rejet automatique : site ni en français ni avec une adresse en France, sans l\'adresse ni le dirigeant du registre';
+  }
   return {
-    statut, confiance: statut === 'confirme' ? 100 : statut === 'rejete' ? 0 : Math.min(70, score),
+    statut, confiance: statut === 'confirme' ? 100 : statut === 'confirme_registre' ? 90 : statut === 'rejete' ? 0 : Math.min(70, score),
+    par: statut === 'confirme' || (statut === 'rejete' && !motif) ? 'site' : statut === 'confirme_registre' ? 'registre' : motif ? 'auto' : null, motif,
     siren_lu: sirenPage ? siren : ([...autres][0] || null), siren_page: sirenPage, autres_siren: [...autres],
-    indices, pages_lues: lues.filter((p) => p.html).map((p) => p.url), lu: !!accueil,
+    registre: reg.adresse || reg.personne ? { adresse: reg.adresse, dirigeant: reg.personne } : null,
+    indices, pages_lues: lues.filter((p) => p.html).map((p) => p.url), page_legale_trouvee_par: pageLegale ? source : null,
+    rendu_chrome: lues.some((p) => p.rendu), lu: !!accueil,
   };
 }
 function texteIdentite(r) {
   if (r.statut === 'confirme') return `SIREN lu sur le site${r.siren_page ? ` (${r.siren_page})` : ''}`;
-  if (r.statut === 'rejete') return `autre SIREN lu sur le site (${r.autres_siren.join(', ')}) : homonyme`;
+  if (r.statut === 'confirme_registre') return `adresse du siège et dirigeant lus sur le site (${r.registre.adresse} ; ${r.registre.dirigeant}), SIREN absent`;
+  if (r.statut === 'confirme_manuel') return `confirmé à la main${r.auteur ? ` par ${r.auteur}` : ''}${r.motif ? ` : ${r.motif}` : ''}`;
+  if (r.statut === 'rejete') return r.motif ? (r.par === 'manuel' ? `rejeté à la main${r.auteur ? ` par ${r.auteur}` : ''} : ${r.motif}` : r.motif) : `autre SIREN lu sur le site (${(r.autres_siren || []).join(', ')}) : homonyme`;
   return `SIREN absent du site${r.lu ? '' : ' (site illisible)'}, confiance ${r.confiance}/100${r.indices.length ? ` : ${r.indices.join(', ')}` : ''}`;
 }
-const confirmeParCrawler = (siren, domaine) => ({ statut: 'confirme', confiance: 100, siren_lu: siren, siren_page: `https://${domaine}/`, autres_siren: [], indices: [], pages_lues: [], lu: true });
+const confirmeParCrawler = (siren, domaine) => ({ statut: 'confirme', confiance: 100, par: 'site', siren_lu: siren, siren_page: `https://${domaine}/`, autres_siren: [], indices: [], pages_lues: [], lu: true });
+// Données du registre utiles à la reconnaissance du site (fiche de l'annuaire des entreprises).
+const registreDe = (e) => (e && e.found !== false ? { code_postal: e.code_postal, voie_numero: e.voie_numero, voie_libelle: e.voie_libelle, dirigeant_nom: e.dirigeant_nom, dirigeant_prenom: e.dirigeant_prenom, raison_sociale: e.raison_sociale, nature_juridique: e.nature_juridique } : null);
 
 // Clients rattachés depuis le site d'un prestataire : détachés (homonyme, ou faux client). Rien n'est supprimé.
 const SOURCES_AGENCE = ['références du prestataire', 'crédit en retour'];
@@ -338,27 +450,37 @@ const clientsRattaches = async (db, domaine) => (await db.pool.query("SELECT id,
 // Site non confirmé : « a_verifier » (SIREN absent) ou « homonyme » (autre SIREN lu), gravité 0, hors liste par
 // défaut, jamais cité, raison dans les preuves, clients détachés. Seulement pour un site trouvé par le nom au BODACC :
 // un prestataire connu autrement (crawl, mentions légales) n'est jamais touché.
+// Sources d'un site trouvé par le nom (jamais par son SIREN) : seules celles-là changent au contrôle d'identité.
+const SOURCE_NOM = 'BODACC, site trouvé par le nom';
+const SOURCE_REGISTRE = 'registre : adresse du siège et dirigeant sur le site';
+const SOURCE_MANUEL = 'décision manuelle';
+const SOURCES_NOM = [SOURCE_NOM, SOURCE_REGISTRE, SOURCE_MANUEL];
+const IDENTITE_VERSION = 2;   // règles d'identité : 2 = plan du site, Chrome, registre, rejet automatique
 async function marquerNonConfirme(db, domaine, idt) {
   const rejete = idt.statut === 'rejete';
   const nature = rejete ? `homonyme : ${texteIdentite(idt)}` : `rattachement à vérifier : ${texteIdentite(idt)}`;
   await db.pool.query(
     `UPDATE prestataires SET statut = $2, gravite = 0, identite_statut = $3, identite_confiance = $4, identite = $5, identite_indices = $6, portefeuille_le = NULL,
+       siren_source = $8, identite_version = $9,
        preuves = $7::jsonb || COALESCE((SELECT jsonb_agg(e) FROM jsonb_array_elements(COALESCE(preuves, '[]'::jsonb)) e WHERE e->>'type' NOT IN ('homonyme', 'identite')), '[]'::jsonb)
-     WHERE domaine = $1 AND siren_source = 'BODACC, site trouvé par le nom'`,
+     WHERE domaine = $1 AND siren_source = ANY($10::text[])`,
     [domaine, rejete ? 'homonyme' : 'a_verifier', idt.statut, idt.confiance, JSON.stringify(idt), texteIdentite(idt),
-      JSON.stringify([{ source: 'contrôle d\'identité', type: rejete ? 'homonyme' : 'identite', niveau: 0, date: new Date().toISOString().slice(0, 10), nature }])]);
+      JSON.stringify([{ source: 'contrôle d\'identité', type: rejete ? 'homonyme' : 'identite', niveau: 0, date: new Date().toISOString().slice(0, 10), nature }]),
+      SOURCE_NOM, IDENTITE_VERSION, SOURCES_NOM]);
   return detacher(db, (await clientsRattaches(db, domaine)).map((r) => r.id));
 }
-// Site confirmé (SIREN lu) : identité certaine, statut d'après les faits du BODACC, portefeuille à lire.
+// Site confirmé (SIREN lu ; ou adresse et dirigeant du registre ; ou à la main) : statut d'après les faits du BODACC,
+// portefeuille à lire. Seul un SIREN lu rend le fait citable dans un email (source « mentions légales du site »).
 async function marquerConfirme(db, domaine, idt) {
+  const source = idt.statut === 'confirme' ? 'mentions légales du site' : idt.statut === 'confirme_registre' ? SOURCE_REGISTRE : SOURCE_MANUEL;
   const P = require('./prestataireService');
   const p = (await db.pool.query('SELECT preuves FROM prestataires WHERE domaine = $1', [domaine])).rows[0];
   const faits = ((p && p.preuves) || []).filter((e) => e && !['homonyme', 'identite'].includes(e.type));
   const { gravite, statut } = P.conclure(faits);
   await db.pool.query(
-    `UPDATE prestataires SET siren_source = 'mentions légales du site', identite_statut = 'confirme', identite_confiance = 100, identite = $2, identite_indices = $3,
+    `UPDATE prestataires SET siren_source = $7, identite_statut = $8, identite_confiance = $9, identite = $2, identite_indices = $3, identite_version = $10,
        statut = $4, gravite = $5, preuves = $6, portefeuille_le = NULL WHERE domaine = $1`,
-    [domaine, JSON.stringify(idt), texteIdentite(idt), statut, gravite, JSON.stringify(faits)]);
+    [domaine, JSON.stringify(idt), texteIdentite(idt), statut, gravite, JSON.stringify(faits), source, idt.statut, idt.confiance, IDENTITE_VERSION]);
 }
 
 /**
@@ -373,19 +495,29 @@ async function controlerIdentites(db, deps = {}, { limite = 30, portefeuilles = 
   const out = { controles: [], confirmes: [], a_verifier: [], homonymes: [], faux_clients_detaches: 0, portefeuilles_revus: [] };
   const { rows } = await db.pool.query(
     `SELECT p.domaine, p.nom, p.siren, b.nom AS nom_bodacc, b.code_postal, b.ville FROM prestataires p LEFT JOIN prestataires_bodacc b ON b.siren = p.siren
-      WHERE p.siren_source = 'BODACC, site trouvé par le nom' AND p.identite_statut IS NULL AND p.ignore_le IS NULL ORDER BY p.domaine LIMIT $1`, [limite]);
+      WHERE p.siren_source = ANY($2::text[]) AND COALESCE(p.identite_version, 0) < $3 AND COALESCE(p.identite->>'par', '') <> 'manuel' AND p.ignore_le IS NULL
+      ORDER BY p.domaine LIMIT $1`, [limite, SOURCES_NOM, IDENTITE_VERSION]);
   for (const p of rows) {
-    const idt = await verifierIdentite({ domaine: p.domaine, siren: p.siren, nom: p.nom_bodacc || p.nom, code_postal: p.code_postal, ville: p.ville }, x);
-    const bodaccStatut = idt.statut === 'confirme' ? 'site_trouve' : idt.statut === 'rejete' ? 'homonyme' : 'a_verifier';
-    if (idt.statut === 'confirme') { await marquerConfirme(db, p.domaine, idt); out.confirmes.push(p.domaine); }
+    const e = p.siren ? await x.parSiren(p.siren).catch(() => null) : null;   // adresse du siège, dirigeant
+    if (x.pause) await sleep(x.pause);
+    const idt = await verifierIdentite({ domaine: p.domaine, siren: p.siren, nom: p.nom_bodacc || p.nom, code_postal: p.code_postal, ville: p.ville, registre: registreDe(e) }, x);
+    const confirme = ['confirme', 'confirme_registre'].includes(idt.statut);
+    const bodaccStatut = confirme ? 'site_trouve' : idt.statut === 'rejete' ? 'homonyme' : 'a_verifier';
+    if (confirme) { await marquerConfirme(db, p.domaine, idt); out.confirmes.push(p.domaine); }
     else { await marquerNonConfirme(db, p.domaine, idt); (idt.statut === 'rejete' ? out.homonymes : out.a_verifier).push(p.domaine); }
+    // Confirmé : portefeuille lu tout de suite (clients retenus comptés) ; sinon aucun client.
+    let nb = 0;
+    if (confirme) {
+      await decouvrirPortefeuille(db, p.domaine, x).catch((er) => console.error('[Prestataires BODACC] portefeuille', p.domaine, ':', er.message));
+      nb = (await db.pool.query("SELECT COUNT(*)::int AS n FROM crawl_results WHERE LOWER(REGEXP_REPLACE(prestataire, '^www\\.', '')) = $1", [p.domaine])).rows[0].n;
+    }
     if (p.siren) {
       await db.pool.query(
-        `UPDATE prestataires_bodacc SET statut = $2, nb_clients = CASE WHEN $2 = 'site_trouve' THEN nb_clients ELSE 0 END, identite_statut = $3, identite_confiance = $4, identite = $5,
+        `UPDATE prestataires_bodacc SET statut = $2, nb_clients = $7, identite_statut = $3, identite_confiance = $4, identite = $5,
            domaine_source = 'nom dans le titre du site ; ' || $6 WHERE siren = $1`,
-        [p.siren, bodaccStatut, idt.statut, idt.confiance, JSON.stringify(idt), texteIdentite(idt)]);
+        [p.siren, confirme && nb ? 'clients_trouves' : bodaccStatut, idt.statut, idt.confiance, JSON.stringify(idt), texteIdentite(idt), nb]);
     }
-    out.controles.push({ domaine: p.domaine, statut: idt.statut, confiance: idt.confiance, indices: idt.indices });
+    out.controles.push({ domaine: p.domaine, statut: idt.statut, confiance: idt.confiance, indices: idt.indices, motif: idt.motif || undefined, registre: idt.registre || undefined });
   }
   const faux = (await db.pool.query('SELECT id, domain FROM crawl_results WHERE prestataire IS NOT NULL AND prestataire_source = ANY($1::text[])', [SOURCES_AGENCE])).rows.filter((r) => horsPortefeuille(hoteNu(r.domain)));
   out.faux_clients_detaches = await detacher(db, faux.map((r) => r.id));
@@ -451,7 +583,7 @@ async function decouvrirPortefeuille(db, domaine, deps = {}) {
 // ---------- relevé quotidien ----------
 const D = (deps = {}) => ({
   get: getDefaut, page: pageDefaut, parSiren: require('./sireneEnrich').parSiren,
-  detect: (l) => require('./ccProspectorRunner').runDetect(l, { concurrency: 6, timeout: 12 }), ip: ipDefaut, titulaire: titulaireDefaut,
+  detect: (l) => require('./ccProspectorRunner').runDetect(l, { concurrency: 6, timeout: 12 }), ip: ipDefaut, titulaire: titulaireDefaut, rendu: renduDefaut,
   pause: 250, maintenant: () => new Date(), mail: envoyerMail, ...deps,
 });
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
@@ -501,13 +633,13 @@ async function traiterAnnonce(db, a, x) {
   // Identité : SIREN lu sur le site (par le crawler, ou ici dans l'accueil, les mentions légales, les CGV). Le nom
   // seul ne confirme jamais : sinon « a_verifier » (SIREN absent) ou « homonyme » (autre SIREN), sans portefeuille.
   const idt = site.source === 'SIREN lu sur le site' || site.certain ? confirmeParCrawler(siren, site.domaine)
-    : await verifierIdentite({ domaine: site.domaine, siren, nom: fiche.nom, code_postal: fiche.code_postal, ville: fiche.ville }, x);
+    : await verifierIdentite({ domaine: site.domaine, siren, nom: fiche.nom, code_postal: fiche.code_postal, ville: fiche.ville, registre: registreDe(e) }, x);
   const domaineSource = site.source === 'SIREN lu sur le site' ? site.source : `${site.source} ; ${texteIdentite(idt)}`;
   const majBodacc = (statut, nb, erreur = null) => db.pool.query(
     'UPDATE prestataires_bodacc SET domaine = $2, domaine_source = $3, nb_clients = $4, statut = $5, erreur = $6, identite_statut = $7, identite_confiance = $8, identite = $9, maj_le = NOW() WHERE siren = $1',
     [siren, site.domaine, domaineSource, nb, statut, erreur, idt.statut, idt.confiance, JSON.stringify(idt)]);
   const { gravite, statut } = P.conclure([preuve]);
-  if (idt.statut !== 'confirme') {
+  if (!['confirme', 'confirme_registre'].includes(idt.statut)) {
     if (site.source !== 'prestataire déjà connu du CRM') {
       await db.pool.query(
         `INSERT INTO prestataires (domaine, nom, siren, siren_source, statut, gravite, preuves, verifie_le) VALUES ($1, $2, $3, 'BODACC, site trouvé par le nom', 'a_verifier', 0, $4, NOW())
@@ -519,16 +651,59 @@ async function traiterAnnonce(db, a, x) {
   }
   // Prestataire du signal : même table que ceux crédités sur les sites crawlés (vérification du lundi comprise).
   await db.pool.query(
-    `INSERT INTO prestataires (domaine, nom, siren, siren_source, statut, gravite, preuves, verifie_le) VALUES ($1, $2, $3, 'mentions légales du site', $4, $5, $6, NOW())
+    `INSERT INTO prestataires (domaine, nom, siren, siren_source, statut, gravite, preuves, verifie_le) VALUES ($1, $2, $3, $7, $4, $5, $6, NOW())
      ON CONFLICT (domaine) DO UPDATE SET siren = COALESCE(prestataires.siren, EXCLUDED.siren), siren_source = COALESCE(prestataires.siren_source, EXCLUDED.siren_source),
        nom = COALESCE(prestataires.nom, EXCLUDED.nom), statut = CASE WHEN EXCLUDED.gravite > prestataires.gravite THEN EXCLUDED.statut ELSE prestataires.statut END,
        gravite = GREATEST(prestataires.gravite, EXCLUDED.gravite), preuves = CASE WHEN EXCLUDED.gravite > prestataires.gravite THEN EXCLUDED.preuves ELSE prestataires.preuves END`,
-    [site.domaine, fiche.nom, siren, statut, gravite, JSON.stringify([preuve])]);
-  await db.pool.query("UPDATE prestataires SET identite_statut = 'confirme', identite_confiance = 100, identite = $2, identite_indices = $3 WHERE domaine = $1", [site.domaine, JSON.stringify(idt), texteIdentite(idt)]);
+    [site.domaine, fiche.nom, siren, statut, gravite, JSON.stringify([preuve]), idt.statut === 'confirme' ? 'mentions légales du site' : SOURCE_REGISTRE]);
+  await db.pool.query('UPDATE prestataires SET identite_statut = $4, identite_confiance = $5, identite = $2, identite_indices = $3, identite_version = $6 WHERE domaine = $1',
+    [site.domaine, JSON.stringify(idt), texteIdentite(idt), idt.statut, idt.confiance, IDENTITE_VERSION]);
   const pf = await decouvrirPortefeuille(db, site.domaine, x).catch((er) => ({ rattaches: 0, erreur: er.message }));
   const nb = (await db.pool.query("SELECT COUNT(*)::int AS n FROM crawl_results WHERE LOWER(REGEXP_REPLACE(prestataire, '^www\\.', '')) = $1", [site.domaine])).rows[0].n;
   await majBodacc(nb ? 'clients_trouves' : 'site_trouve', nb, pf.erreur || null);
-  return { ...fiche, domaine: site.domaine, domaine_source: domaineSource, identite_statut: 'confirme', identite_confiance: 100, nb_clients: nb, nouveau: !deja };
+  return { ...fiche, domaine: site.domaine, domaine_source: domaineSource, identite_statut: idt.statut, identite_confiance: idt.confiance, nb_clients: nb, nouveau: !deja };
+}
+
+/**
+ * Décision manuelle sur le site d'une agence trouvée par le nom (bouton de l'onglet, outil trancher_site_agence) :
+ * « confirme » : le site est bien le sien → portefeuille lu (jamais cité dans un email : seul un SIREN lu le permet) ;
+ * « rejete » : homonyme → clients détachés, hors liste. Gardée (auteur, date, motif) et jamais recontrôlée ensuite.
+ * Refusée si l'identité est déjà certaine (SIREN lu sur le site). simulation : aperçu, rien d'écrit.
+ */
+async function trancher(db, { siren = null, domaine = null, decision, motif = null, auteur = null, simulation = false, attendre = true } = {}, deps = {}) {
+  await assurerTables(db.pool);
+  if (!['confirme', 'rejete'].includes(decision)) throw err(400, 'decision : confirme ou rejete');
+  const b = siren ? (await db.pool.query('SELECT * FROM prestataires_bodacc WHERE siren = $1', [String(siren).replace(/\D/g, '')])).rows[0] : null;
+  if (siren && !b) throw err(404, `SIREN ${siren} absent des agences repérées au BODACC`);
+  const d = hoteNu((b && b.domaine) || domaine);
+  if (!d) throw err(404, 'aucun site rattaché à cette agence');
+  const p = (await db.pool.query('SELECT * FROM prestataires WHERE domaine = $1', [d])).rows[0];
+  if (!p) throw err(404, `prestataire ${d} inconnu`);
+  if (p.siren_source === 'mentions légales du site') throw err(409, `${d} : identité déjà certaine (SIREN lu sur le site), rien à trancher`);
+  if (!SOURCES_NOM.includes(p.siren_source)) throw err(409, `${d} : prestataire connu par le crawl (${p.siren_source || 'sans SIREN'}), pas un site trouvé par le nom`);
+  const avant = require('./prestataireService').identite(p);
+  const idt = { statut: decision === 'confirme' ? 'confirme_manuel' : 'rejete', confiance: decision === 'confirme' ? null : 0, par: 'manuel', motif: motif || null, auteur: auteur || null,
+    date: new Date().toISOString(), indices: (p.identite && p.identite.indices) || [], autres_siren: (p.identite && p.identite.autres_siren) || [], lu: true };
+  const effet = decision === 'confirme' ? 'portefeuille lu (clients cités dans ses références ou qui le créditent) ; fait jamais cité dans un email (pas de SIREN lu)' : 'clients détachés ; hors liste par défaut ; plus jamais rattaché automatiquement';
+  if (simulation) return { simulation: true, domaine: d, siren: p.siren, identite_avant: avant, identite_apres: { statut: idt.statut, par: 'manuel', motif: idt.motif }, effet };
+  const sirenP = p.siren || (b && b.siren);
+  if (decision === 'confirme') {
+    await marquerConfirme(db, d, idt);
+    if (sirenP) await db.pool.query("UPDATE prestataires_bodacc SET statut = 'site_trouve', identite_statut = $2, identite_confiance = NULL, identite = $3, domaine_source = 'nom dans le titre du site ; ' || $4 WHERE siren = $1", [sirenP, idt.statut, JSON.stringify(idt), texteIdentite(idt)]);
+    const lire = async () => {
+      const pf = await decouvrirPortefeuille(db, d, deps);
+      const nb = (await db.pool.query("SELECT COUNT(*)::int AS n FROM crawl_results WHERE LOWER(REGEXP_REPLACE(prestataire, '^www\\.', '')) = $1", [d])).rows[0].n;
+      if (sirenP) await db.pool.query('UPDATE prestataires_bodacc SET nb_clients = $2, statut = $3 WHERE siren = $1', [sirenP, nb, nb ? 'clients_trouves' : 'site_trouve']);
+      return { ...pf, sites_clients: nb };
+    };
+    if (!attendre) { lire().catch((e) => console.error('[Prestataires BODACC] portefeuille', d, ':', e.message)); return { domaine: d, siren: sirenP, identite: idt.statut, effet, portefeuille: 'lecture en cours' }; }
+    const pf = await lire();
+    return { domaine: d, siren: sirenP, identite: idt.statut, effet, portefeuille: { retenus: pf.retenus || [], ecartes: (pf.ecartes || []).length, sites_clients: pf.sites_clients, erreur: pf.erreur || pf.refuse || undefined } };
+  }
+  const detaches = await marquerNonConfirme(db, d, idt);
+  await db.pool.query('UPDATE prestataires SET identite_version = $2 WHERE domaine = $1', [d, IDENTITE_VERSION]);
+  if (sirenP) await db.pool.query("UPDATE prestataires_bodacc SET statut = 'homonyme', nb_clients = 0, identite_statut = 'rejete', identite_confiance = 0, identite = $2, domaine_source = 'nom dans le titre du site ; ' || $3 WHERE siren = $1", [sirenP, JSON.stringify(idt), texteIdentite(idt)]);
+  return { domaine: d, siren: sirenP, identite: 'rejete', effet, clients_detaches: detaches };
 }
 
 let enCours = null;
@@ -546,6 +721,8 @@ async function relever(db, deps = {}, { jours = null } = {}) {
     const out = { jours: [], nouveaux: [], identites: await controlerIdentites(db, x).catch((e) => ({ erreur: e.message })) };
     for (const jour of liste.filter((j) => !faits.has(j))) {
       const annonces = await annoncesDuJour(jour, x.get);
+      // Annonces des SIREN suivis gardées dans le CRM (vérification du lundi sans appel au BODACC).
+      await require('./bodaccLocal').releve(db, jour, annonces).catch((e) => console.error('[Prestataires BODACC] annonces gardées :', e.message));
       let web = 0;
       if (x.surProgression) x.surProgression({ jour, fait: 0, total: annonces.length, web });
       for (const [i, a] of annonces.entries()) {
@@ -570,6 +747,7 @@ function texteMail(liste) {
     `  ${f.nature} · BODACC du ${fmt(f.date_parution)}${f.tribunal ? ` · ${f.tribunal}` : ''}`,
     f.liquidateur ? `  ${f.liquidateur}` : null,
     !f.domaine ? '  Site non trouvé'
+      : f.identite_statut === 'confirme_registre' ? `  Site : ${f.domaine} (adresse du siège et dirigeant lus sur le site, SIREN absent : jamais cité) · ${f.nb_clients || 0} site(s) client(s) retrouvé(s)`
       : f.identite_statut && f.identite_statut !== 'confirme' ? `  Site non confirmé : ${f.domaine} (SIREN absent du site, confiance ${f.identite_confiance}/100) · clients non recherchés`
         : `  Site : ${f.domaine} · ${f.nb_clients || 0} site(s) client(s) retrouvé(s)`,
     f.url ? `  ${f.url}` : null,
@@ -617,4 +795,4 @@ function lancer(db) {
 }
 const _reinitialiser = () => { enCours = null; };
 
-module.exports = { controlerIdentites, verifierIdentite, sirensLus, trierClients, creditEnRetour, texteIdentite, horsPortefeuille, NAF_WEB, assurerTables, annoncesDuJour, liquidateur, domainesCandidats, choisirSite, clientsCites, decouvrirPortefeuille, traiterAnnonce, relever, portefeuillesEnAttente, lister, lancer, start, texteMail, _reinitialiser };
+module.exports = { trancher, IDENTITE_VERSION, controlerIdentites, verifierIdentite, lireRegistre, sirensLus, trierClients, creditEnRetour, texteIdentite, horsPortefeuille, NAF_WEB, assurerTables, annoncesDuJour, liquidateur, domainesCandidats, choisirSite, clientsCites, decouvrirPortefeuille, traiterAnnonce, relever, portefeuillesEnAttente, lister, lancer, start, texteMail, _reinitialiser };

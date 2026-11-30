@@ -48,6 +48,41 @@ test('panne du BODACC : preuves gardées, plus interrogé après 3 échecs, ratt
     // Annuaire des entreprises injoignable : la preuve SIRENE « cessée » est gardée.
     await pool.query("UPDATE prestataires SET statut = 'ferme', gravite = 2, preuves = $1 WHERE domaine = 'agence-a.fr'", [JSON.stringify([{ source: 'SIRENE', type: 'cessee', niveau: 2, nature: 'entreprise cessée dans le répertoire SIRENE' }])]);
     const rs = await P.verifier(db, { domaines: ['agence-a.fr'] }, { ...deps(async () => []), parSiren: async () => ({ found: false, error: 'timeout of 8000ms exceeded' }) });
-    assert.deepEqual([rs.resultats[0].statut, rs.resultats[0].gravite], ['ferme', 2]);
+    const pa = (await pool.query("SELECT preuves FROM prestataires WHERE domaine = 'agence-a.fr'")).rows[0].preuves;
+    assert.ok(pa.some((e) => e.source === 'SIRENE' && e.type === 'cessee'), 'preuve SIRENE gardée');
+    assert.equal(rs.resultats[0].statut, 'procedure', 'annonce lue dans le CRM (SIREN suivi depuis le rattrapage)');
+  });
+});
+
+test('annonces gardées dans le CRM : vérification sans appel au BODACC, relevé quotidien, suivi par lots', { skip: !hasDb() && 'TEST_DATABASE_URL absent' }, async () => {
+  await withSchema('prest_local', async ({ pool }) => {
+    const db = { pool };
+    await P.assurerTables(pool);
+    const L = require('../services/bodaccLocal');
+    const sirens = ['800000101', '800000102', '800000103', '800000104'];
+    for (const [i, s] of sirens.entries()) await pool.query("INSERT INTO prestataires (domaine, siren, siren_source, statut, gravite) VALUES ($1, $2, 'mentions légales du site', 'actif', 0)", [`agence-${i}.fr`, s]);
+    const ann = (id, siren, date, famille = 'collective') => ({ id, registre: [siren.replace(/(\d{3})(\d{3})(\d{3})/, '$1 $2 $3'), siren], dateparution: date, familleavis: famille, familleavis_lib: famille === 'collective' ? 'Procédures collectives' : 'Radiations', tribunal: 'Tribunal de commerce de Lyon', jugement: JSON.stringify({ famille: "Jugement d'ouverture", nature: "Jugement d'ouverture de redressement judiciaire", date: date, complementJugement: 'long texte non gardé' }) });
+    const appels = [];
+    const fetch = async (s) => { appels.push(s); return s === '800000101' ? [ann('H1', s, '2025-06-02'), { id: 'D1', registre: [s], dateparution: '2025-07-01', familleavis: 'dpc' }] : []; };
+    // Suivi par lots : 3 SIREN interrogés, une seule fois chacun.
+    let r = await L.suivre(db, { fetch, limite: 3, pause: 0, maintenant: () => new Date('2026-11-30T10:00:00Z') });
+    assert.deepEqual([r.a_suivre, r.suivis, appels.length], [3, 3, 3]);
+    r = await L.suivre(db, { fetch, limite: 10, pause: 0, maintenant: () => new Date('2026-11-30T10:00:00Z') });
+    assert.deepEqual([r.a_suivre, appels.length], [1, 4], 'seul le 4e reste');
+    assert.deepEqual((await pool.query("SELECT annonce FROM bodacc_annonces WHERE siren = '800000101'")).rows.map((x) => [x.annonce.id, JSON.parse(x.annonce.jugement).complementJugement]), [['H1', undefined]], 'dépôt des comptes non gardé ; jugement réduit');
+    // Relevés des 30/11 et 01/12 : annonces des SIREN suivis gardées, les autres ignorées.
+    await L.releve(db, '2026-11-30', [ann('R1', '800000102', '2026-11-30', 'radiation'), ann('X1', '999999999', '2026-11-30')]);
+    await L.releve(db, '2026-12-01', []);
+    assert.deepEqual((await pool.query('SELECT siren FROM bodacc_annonces ORDER BY siren')).rows.map((x) => x.siren), ['800000101', '800000102']);
+    // Vérification du 02/12 : tous les jours depuis l'interrogation sont relevés → aucun appel au BODACC.
+    const verif = (fetchV) => P.verifier(db, { domaines: ['agence-0.fr', 'agence-1.fr'] }, { pause: 0, maintenant: () => new Date('2026-12-02T06:07:00Z'), detect: async (l) => l.map((d) => ({ domain: d, http_status: 200, title: d })), parSiren: async (s) => ({ found: true, siren: s, etat: 'A' }), bodacc: fetchV });
+    let appelsV = 0;
+    const v = await verif(async () => { appelsV++; throw new Error('ne doit pas être appelé'); });
+    assert.equal(appelsV, 0, 'annonces lues dans le CRM');
+    assert.deepEqual(v.resultats.map((x) => [x.domaine, x.statut]).sort(), [['agence-0.fr', 'procedure'], ['agence-1.fr', 'ferme']]);
+    // Un jour non relevé (CRM arrêté) : le SIREN est réinterrogé une fois.
+    const v2 = await P.verifier(db, { domaines: ['agence-0.fr'] }, { pause: 0, maintenant: () => new Date('2026-12-05T06:07:00Z'), detect: async (l) => l.map((d) => ({ domain: d, http_status: 200 })), parSiren: async (s) => ({ found: true, siren: s, etat: 'A' }), bodacc: async (s) => { appelsV++; return [ann('H1', s, '2025-06-02')]; } });
+    assert.deepEqual([appelsV, v2.resultats[0].statut], [1, 'procedure']);
+    assert.deepEqual(await L.etat(db), { sirens_suivis: 4, annonces_gardees: 2, jours_releves: 2, dernier_jour_releve: (await pool.query("SELECT '2026-12-01'::date AS d")).rows[0].d });
   });
 });
