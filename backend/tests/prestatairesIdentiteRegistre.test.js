@@ -60,6 +60,9 @@ test('registre : adresse du siège et dirigeant (ou entrepreneur) lus sur le sit
   const en = await B.verifierIdentite({ domaine: 'kitra.com', siren: S, nom: 'KITRA', registre: sas }, lecteur({ 'https://kitra.com/': '<html lang="en"><p>Kitra is a fashion brand from London. Shop our new collection and find your style with our team.</p></html>' }));
   assert.deepEqual([en.statut, en.par], ['rejete', 'auto']);
   assert.equal((await B.verifierIdentite({ domaine: 'muet.com', siren: S, nom: 'MUET' }, lecteur({}))).statut, 'a_verifier');
+  // Coquille JavaScript que Chrome n'a pas pu afficher : langue illisible, jamais rejeté.
+  const coquille = await B.verifierIdentite({ domaine: 'appli.com', siren: S, nom: 'APPLI' }, lecteur({ 'https://appli.com/': `<html><body><div id="root"></div><noscript>You need to enable JavaScript to run this app.</noscript>${'<script>var a=1;</script>'.repeat(5)}</body></html>` }));
+  assert.equal(coquille.statut, 'a_verifier');
 });
 
 async function createFromSchema(pool, name) {

@@ -147,24 +147,36 @@ function motif(p) {
 }
 
 // ---------- sources ----------
-// Appel au BODACC : refus passager (403 ou 429 quand on l'interroge trop vite, 5xx, réseau) réessayé après 5 s, 20 s
-// puis 60 s ; renvoie la dernière réponse sinon.
+// Appel au BODACC. 429, 5xx, réseau : réessayé après 5 s, 20 s puis 60 s. 403 (le BODACC refuse ce serveur, quota
+// dépassé) : pas de nouvel essai, et plus aucun appel au BODACC pendant 6 h (insister prolonge le blocage).
 const ATTENTES_BODACC = [5000, 20000, 60000];
-async function getBodacc(url, params, { attentes = ATTENTES_BODACC, http = axios.get } = {}) {
+const PAUSE_REFUS_BODACC = 6 * 3600 * 1000;
+let bodaccEnPause = null;   // { jusqua, raison }
+function pauseBodacc() { return bodaccEnPause && bodaccEnPause.jusqua > Date.now() ? bodaccEnPause : null; }
+const detailReponse = (res) => { const d = res && res.data; const m = d && (d.message || d.error || (typeof d === 'string' ? d : null)); return m ? ` : ${String(m).replace(/\s+/g, ' ').slice(0, 140)}` : ''; };
+async function getBodacc(url, params, { attentes = ATTENTES_BODACC, http = axios.get, maintenant = () => Date.now() } = {}) {
+  const p = pauseBodacc();
+  if (p) throw new Error(`en pause jusqu'à ${new Date(p.jusqua).toLocaleTimeString('fr-FR', { timeZone: 'Europe/Paris', hour: '2-digit', minute: '2-digit' })} (${p.raison})`);
   for (let i = 0; ; i++) {
     let res = null, erreur = null;
     try { res = await http(url, { params, timeout: 30000, headers: { 'User-Agent': 'CRM-PixFeed/1.0' }, validateStatus: () => true }); } catch (e) { erreur = e; }
-    const passager = erreur || [403, 429].includes(res.status) || res.status >= 500;
+    if (res && res.status === 403) {
+      bodaccEnPause = { jusqua: maintenant() + PAUSE_REFUS_BODACC, raison: `refus 403${detailReponse(res)}` };
+      console.error(`[Prestataires] BODACC : refus 403${detailReponse(res)} ; plus d'appel pendant 6 h`);
+      return res;
+    }
+    const passager = erreur || res.status === 429 || res.status >= 500;
     if (!passager || i >= attentes.length) { if (erreur) throw erreur; return res; }
     await sleep(attentes[i]);
   }
 }
+const _leverPauseBodacc = () => { bodaccEnPause = null; };
 // BODACC (open data DILA) : annonces d'un SIREN. registre = ["123 456 789", "123456789"] selon les annonces.
 async function annoncesBodacc(siren, opts = {}) {
   const s = String(siren).replace(/\D/g, '');
   const espace = `${s.slice(0, 3)} ${s.slice(3, 6)} ${s.slice(6)}`;
   const res = await getBodacc(BODACC_URL(), { where: `registre="${s}" OR registre="${espace}"`, order_by: 'dateparution desc', limit: 50 }, opts);
-  if (res.status >= 400) throw new Error(`BODACC a répondu ${res.status}${res.data && res.data.message ? ` : ${res.data.message}` : ''}`);
+  if (res.status >= 400) throw new Error(`BODACC a répondu ${res.status}${detailReponse(res)}`);
   const recs = (res.data && (res.data.results || res.data.records)) || [];
   return recs.map((x) => x.fields || x).filter((x) => [].concat(x.registre || []).some((v) => String(v).replace(/\D/g, '') === s));
 }
@@ -428,9 +440,15 @@ function lancer(db) {
 function etat() { return { en_cours: enCours }; }
 // Rattrapage : prestataires dont la dernière vérification n'a pas pu joindre le BODACC ou l'annuaire, revérifiés
 // (au démarrage et chaque jour), sans mail : leurs preuves avaient été gardées, rien de nouveau à signaler.
+// Seuls les prestataires dont les annonces sont déjà dans le CRM (SIREN suivi, ou sans SIREN) sont revérifiés : les
+// autres attendent le suivi en tâche de fond, seul à interroger le BODACC (par petits lots).
 async function rattraper(db, deps = {}, { limite = 300 } = {}) {
   await assurerTables(db.pool);
-  const { rows } = await db.pool.query("SELECT domaine FROM prestataires WHERE ignore_le IS NULL AND erreur ~* '(BODACC|annuaire des entreprises) :' ORDER BY verifie_le NULLS FIRST LIMIT $1", [limite]);
+  if (!deps.bodacc && pauseBodacc()) return { verifies: 0, encore_en_erreur: 0, en_pause: pauseBodacc().raison };
+  const { rows } = await db.pool.query(
+    `SELECT p.domaine FROM prestataires p WHERE p.ignore_le IS NULL AND p.erreur ~* '(BODACC|annuaire des entreprises) :'
+        AND (p.siren IS NULL OR EXISTS (SELECT 1 FROM bodacc_sirens b WHERE b.siren = p.siren))
+      ORDER BY p.verifie_le NULLS FIRST LIMIT $1`, [limite]);
   if (!rows.length) return { verifies: 0, encore_en_erreur: 0 };
   const r = await verifier(db, { domaines: rows.map((x) => x.domaine) }, { pause: 2000, ...deps });
   return { verifies: r.verifies, encore_en_erreur: r.resultats.filter((x) => x.erreur).length };
@@ -453,6 +471,7 @@ async function alerterNouveaux(db, liste) {
 let suiviEnCours = false;
 async function suivreBodacc(db, deps = {}, opts = {}) {
   if (suiviEnCours || enCours) return { deja: true };
+  if (!deps.bodacc && pauseBodacc()) return { en_pause: pauseBodacc().raison, suivis: 0, echecs: 0 };
   suiviEnCours = true;
   try { const x = D(deps); return await require('./bodaccLocal').suivre(db, { fetch: x.bodacc, maintenant: x.maintenant, ...opts }); }
   finally { suiviEnCours = false; }
@@ -467,7 +486,7 @@ function start(db) {
   cron.schedule('*/20 * * * *', suivi, { timezone: 'Europe/Paris' });
   const rattrapage = () => { if (enCours) return; rattraper(db).then((r) => { if (r.verifies) console.log(`[Prestataires] rattrapage : ${r.verifies} revérifié(s), ${r.encore_en_erreur} encore en erreur`); }).catch((e) => console.error('[Prestataires] rattrapage :', e.message)); };
   setTimeout(rattrapage, 3 * 60 * 1000);
-  cron.schedule('43 7 * * *', rattrapage, { timezone: 'Europe/Paris' });
+  cron.schedule('47 * * * *', rattrapage, { timezone: 'Europe/Paris' });   // chaque heure : SIREN devenus suivis entre-temps
 }
 
-module.exports = { motif, identite, trouvePar, getBodacc, rattraper, suivreBodacc, assurerTables, inventaire, verifier, lister, detail, clients, signalPourSite, promouvoir, versCampagne, ficheDuPrestataire, ignorer, lancer, etat, start, preuveBodacc, signauxSite, conclure, annoncesBodacc, estExclu, PRESTATAIRES_EXCLUS };
+module.exports = { motif, identite, trouvePar, getBodacc, pauseBodacc, _leverPauseBodacc, rattraper, suivreBodacc, assurerTables, inventaire, verifier, lister, detail, clients, signalPourSite, promouvoir, versCampagne, ficheDuPrestataire, ignorer, lancer, etat, start, preuveBodacc, signauxSite, conclure, annoncesBodacc, estExclu, PRESTATAIRES_EXCLUS };

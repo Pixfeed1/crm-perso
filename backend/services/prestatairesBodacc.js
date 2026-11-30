@@ -413,7 +413,11 @@ async function verifierIdentite({ domaine, siren, nom, code_postal: cp = null, v
   if (reg.personne) { indices.push(`dirigeant nommé (${reg.personne})`); score += 20; }
   let statut = sirenPage ? 'confirme' : autres.size ? 'rejete' : reg.adresse && reg.personne ? 'confirme_registre' : 'a_verifier';
   let motif = null;
-  if (statut === 'a_verifier' && accueil && !francais && !adresseFrance && !reg.adresse && !reg.personne) {
+  // Jamais pour une page vide ou construite en JavaScript qu'on n'a pas pu afficher : la langue n'y est pas lisible.
+  const coquille = /<noscript|__NEXT_DATA__|__NUXT__|id=["'](root|app|__nuxt)["']|ng-version/i.test(accueil);
+  const langueDeclaree = /<html[^>]*\blang\s*=\s*["']?[a-z]{2}/i.test(accueil);
+  const lisible = !!accueil && (texte.trim().length >= 80 || langueDeclaree) && (!coquille || lues.some((p) => p.rendu));
+  if (statut === 'a_verifier' && lisible && !francais && !adresseFrance && !reg.adresse && !reg.personne) {
     statut = 'rejete';
     motif = 'rejet automatique : site ni en français ni avec une adresse en France, sans l\'adresse ni le dirigeant du registre';
   }

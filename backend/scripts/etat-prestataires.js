@@ -46,7 +46,7 @@ const arg = (n) => { const i = process.argv.indexOf(n); return i > 0 ? process.a
   }
   const loc = await require('../services/bodaccLocal').etat(db);
   console.log(`BODACC gardé dans le CRM : ${loc.sirens_suivis} SIREN suivi(s), ${loc.annonces_gardees} annonce(s), ${loc.jours_releves} jour(s) relevé(s)${loc.dernier_jour_releve ? ` (dernier : ${fmt(loc.dernier_jour_releve)})` : ''}`);
-  const l = await P.lister(db, { gravite_min: 0 });
+  const l = await P.lister(db, { gravite_min: 0, limite: 5000 });
   const t = l.totaux;
   console.log(`\n${t.procedure || 0} en procédure · ${t.ferme || 0} fermés · ${t.abandon || 0} indices · ${t.actif || 0} sans problème · ${t.a_verifier || 0} à vérifier`);
   const indices = l.prestataires.filter((p) => p.statut === 'abandon');
@@ -61,6 +61,7 @@ const arg = (n) => { const i = process.argv.indexOf(n); return i > 0 ? process.a
     'À vérifier (fermés selon les registres, site actif)': (p) => p.statut === 'a_verifier' && p.identite.statut === 'confirme' && p.verifie_le,
     'Site trouvé par le nom, SIREN absent du site (BODACC, non confirmé : à trancher)': (p) => p.identite.statut === 'a_verifier' && p.identite_statut === 'a_verifier',
     'Confirmés par le registre ou à la main (portefeuille lu, jamais cités)': (p) => ['confirme_registre', 'confirme_manuel'].includes(p.identite_statut),
+    'Rejetés automatiquement (site étranger, rien du registre ; annulable dans l\'onglet)': (p) => p.identite_statut === 'rejete' && p.identite.par === 'auto',
   };
   for (const [titre, f] of Object.entries(groupes)) {
     const liste = l.prestataires.filter(f);

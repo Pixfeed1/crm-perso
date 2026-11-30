@@ -5,15 +5,21 @@ const assert = require('node:assert/strict');
 const { hasDb, withSchema } = require('./helpers/db');
 const P = require('../services/prestataireService');
 
-test('BODACC : 403 puis 200 → réessayé ; 403 persistant → dernière réponse', async () => {
-  const reponses = [{ status: 403 }, { status: 429 }, { status: 200, data: { results: [] } }];
+test('BODACC : 429 et 5xx réessayés ; 403 → plus aucun appel pendant 6 h', async () => {
+  const reponses = [{ status: 429 }, { status: 503 }, { status: 200, data: { results: [] } }];
   const appels = [];
   const r = await P.getBodacc('https://bodacc', { limit: 1 }, { attentes: [0, 0, 0], http: async (u, o) => { appels.push(o.params); return reponses.shift(); } });
   assert.deepEqual([r.status, appels.length], [200, 3]);
-  const r2 = await P.getBodacc('https://bodacc', {}, { attentes: [0, 0], http: async () => ({ status: 403 }) });
-  assert.equal(r2.status, 403);
   const r3 = await P.getBodacc('https://bodacc', {}, { attentes: [0], http: async () => ({ status: 400 }) });
   assert.equal(r3.status, 400, 'une vraie erreur n\'est pas réessayée');
+  let n403 = 0;
+  const r2 = await P.getBodacc('https://bodacc', {}, { attentes: [0, 0], http: async () => { n403++; return { status: 403, data: { error: 'You have exceeded the requests limit' } }; } });
+  assert.deepEqual([r2.status, n403], [403, 1], 'pas de nouvel essai sur un 403');
+  assert.match(P.pauseBodacc().raison, /refus 403 : You have exceeded the requests limit/);
+  await assert.rejects(P.getBodacc('https://bodacc', {}, { http: async () => { n403++; return { status: 200 }; } }), /en pause jusqu'à/);
+  assert.equal(n403, 1, 'aucun appel pendant la pause');
+  await assert.rejects(P.annoncesBodacc('123456789'), /en pause/);
+  P._leverPauseBodacc();
 });
 
 test('panne du BODACC : preuves gardées, plus interrogé après 3 échecs, rattrapage sans mail', { skip: !hasDb() && 'TEST_DATABASE_URL absent' }, async () => {
@@ -39,7 +45,11 @@ test('panne du BODACC : preuves gardées, plus interrogé après 3 échecs, ratt
     await pool.query("UPDATE prestataires SET statut = 'actif', gravite = 0, preuves = '[]' WHERE domaine = 'qenvi.com'");
     // Rattrapage, BODACC revenu : statuts rétablis d'après le BODACC, erreurs effacées.
     const annonce = { familleavis: 'collective', familleavis_lib: 'Procédures collectives', dateparution: '2026-11-27', jugement: JSON.stringify({ famille: "Jugement d'ouverture", nature: "Jugement d'ouverture de liquidation judiciaire" }), tribunal: 'Tribunal de commerce de Lyon' };
-    const rr = await P.rattraper(db, deps(async () => [annonce]));
+    // Le suivi (seul à interroger le BODACC, par lots) fait entrer les SIREN ; le rattrapage les revérifie ensuite.
+    assert.deepEqual(await P.rattraper(db, deps(async () => [annonce])), { verifies: 0, encore_en_erreur: 0 }, 'SIREN pas encore suivis : rien');
+    const sv = await P.suivreBodacc(db, deps(async () => [annonce]), { pause: 0 });
+    assert.equal(sv.suivis, 5);
+    const rr = await P.rattraper(db, deps(async () => { throw new Error('le rattrapage n\'appelle pas le BODACC'); }));
     assert.deepEqual(rr, { verifies: 5, encore_en_erreur: 0 });
     const q = (await pool.query("SELECT statut, gravite, erreur FROM prestataires WHERE domaine = 'qenvi.com'")).rows[0];
     assert.deepEqual([q.statut, q.gravite, q.erreur], ['procedure', 3, null]);
