@@ -143,9 +143,9 @@ async function controler(db, b = {}, { maintenant = new Date(), exclure = null }
   const ok = (texte) => out.controles.push({ ok: true, texte });
   const siteId = Number(b.site_id || b.site);
   const c = site.config(siteId);
-  if (!c) throw err(400, `site ${siteId || '?'} : aucun expéditeur de netlinking réglé (OUTREACH_SMTP_*_${siteId || '<site>'} dans backend/.env). pixfeed.net garde son envoi actuel (onglet Backlinks).`, { config: true });
-  if (!site.signature(c)) throw err(400, `signature de ${c.adresse} absente : déposer son HTML dans ${c.fichierSignature} (copié depuis Roundcube)`, { config: true });
-  ok(`expéditeur ${c.adresse}, signature du site ajoutée à l'envoi, aucun suivi de clic`);
+  if (!c) throw err(400, `site ${siteId || '?'} : aucun expéditeur de netlinking réglé (OUTREACH_SMTP_*_${siteId || '<site>'} dans backend/.env).`, { config: true });
+  if (!(await site.signatureEnvoi(db, c))) throw err(400, `signature de ${c.adresse} absente : déposer son HTML dans ${c.fichierSignature} (copié depuis Roundcube)`, { config: true });
+  ok(`expéditeur ${c.adresse}${c.boiteCrm ? ' (boîte d\'envoi du CRM)' : ''}, signature ${c.boiteCrm && !site.signature(c) ? 'des Paramètres du CRM' : 'du site'} ajoutée à l'envoi, aucun suivi de clic`);
 
   // Un envoi, un destinataire, un texte écrit pour la cible.
   const destinataire = String(b.destinataire || '').trim();
@@ -280,7 +280,7 @@ async function cadencerEtEnvoyer(db, x, { ligneId = null } = {}) {
   // Envoi.
   let res;
   try {
-    res = await site.envoyer(c, site.composer(c, { destinataire, objet, corps, en_reponse_a: relance ? relance.dernier.message_id : null }));
+    res = await site.envoyer(c, site.composer(c, { destinataire, objet, corps, en_reponse_a: relance ? relance.dernier.message_id : null, sig: await site.signatureEnvoi(db, c) }));
   } catch (e) {
     await db.pool.query('UPDATE outreach_etat SET prochain_envoi_le = $2 WHERE site = $1', [siteId, out.etat_precedent]).catch(() => {});
     if (ligneId) {

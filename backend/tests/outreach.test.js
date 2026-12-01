@@ -287,3 +287,47 @@ test('route : le serveur MCP (secret partagé) et une session passent ; un appel
     assert.equal((await fetch(url)).status, 401);
   } finally { srv.close(); }
 });
+
+test('pixfeed.net sans boîte de netlinking à lui : boîte d\'envoi du CRM et signature des Paramètres', { skip: !hasDb() }, async () => {
+  await withSchema('outreach_crm', async ({ pool }) => {
+    const db = { pool };
+    await pool.query('CREATE TABLE seo_sites (id INT PRIMARY KEY, domain TEXT)');
+    await pool.query("INSERT INTO seo_sites VALUES (2, 'jurojin.net'), (15, 'pixfeed.net')");
+    for (const t of ['seo_niches', 'seo_link_targets', 'seo_link_outreach']) await createFromSchema(pool, t);
+    await pool.query('CREATE TABLE email_optout (email TEXT PRIMARY KEY, source TEXT, created_at TIMESTAMPTZ DEFAULT NOW())');
+    await pool.query(`CREATE TABLE prospect_refus (id SERIAL PRIMARY KEY, lead_id INTEGER, domaine TEXT, canal VARCHAR(10), motif TEXT, source TEXT, created_at TIMESTAMPTZ DEFAULT NOW(), retire_le TIMESTAMPTZ, retire_motif TEXT)`);
+    const c = await pool.connect(); try { await ensureOutreachTables(c); } finally { c.release(); }
+    await pool.query("INSERT INTO seo_niches (id, name, site_cible, site_id) VALUES (14, 'Écosystème PrestaShop', 'pixfeed.net', 15)");
+    const cible = (await pool.query("INSERT INTO seo_link_targets (niche_id, domain) VALUES (14, 'friendsofpresta.org') RETURNING id")).rows[0].id;
+    const S = require('../services/outreachService');
+    const T = require('../services/outreachSite');
+    const envoyes = [];
+    T.definirTransport({ sendMail: async (m) => { envoyes.push(m); return { messageId: m.messageId, accepted: [m.to], rejected: [] }; } });
+    const mail = { site_id: 15, target_id: cible, destinataire: 'contact@friendsofpresta.org', objet: "Rejoindre l'annuaire des experts PrestaShop", corps: 'Bonjour,\n\nJe migre des boutiques PrestaShop.', simulation: false };
+    const avant = { EMAIL_HOST: process.env.EMAIL_HOST, EMAIL_USER: process.env.EMAIL_USER, EMAIL_PASSWORD: process.env.EMAIL_PASSWORD, EMAIL_PORT: process.env.EMAIL_PORT };
+    try {
+      for (const k of Object.keys(avant)) delete process.env[k];
+      await assert.rejects(S.envoyerMail(db, mail), /aucun expéditeur de netlinking réglé/, 'ni boîte du site ni boîte du CRM');
+      Object.assign(process.env, { EMAIL_HOST: 'mail.pixfeed.test', EMAIL_USER: 'mgueffie@pixfeed.net', EMAIL_PASSWORD: 'x', EMAIL_PORT: '465' });
+      const conf = T.config(15);
+      assert.deepEqual([conf.host, conf.port, conf.secure, conf.from, conf.adresse, conf.boiteCrm], ['mail.pixfeed.test', 465, true, 'Pixfeed <mgueffie@pixfeed.net>', 'mgueffie@pixfeed.net', true]);
+      const hoteJurojin = process.env.OUTREACH_SMTP_HOST_2;
+      delete process.env.OUTREACH_SMTP_HOST_2;
+      assert.equal(T.config(2), null, 'jurojin.net sans sa boîte : rien, jamais la boîte du CRM');
+      if (hoteJurojin !== undefined) process.env.OUTREACH_SMTP_HOST_2 = hoteJurojin;
+      assert.ok(T.sitesConfigures().some((s) => s.site_id === 15 && s.boite === 'boîte du CRM'));
+      // Signature : celle choisie dans les Paramètres du CRM (sinon la signature par défaut du CRM).
+      await pool.query('CREATE TABLE company_settings (id SERIAL PRIMARY KEY, email_signature TEXT)');
+      await pool.query("INSERT INTO company_settings (email_signature) VALUES ('<p>Marc Gueffie<br>PixFeed</p>')");
+      const sim = await S.envoyerMail(db, { ...mail, simulation: true });
+      assert.ok(sim.controles.some((x) => /expéditeur mgueffie@pixfeed\.net \(boîte d'envoi du CRM\), signature des Paramètres du CRM/.test(x.texte)));
+      await S.envoyerMail(db, mail);
+      assert.equal(envoyes.length, 1);
+      assert.deepEqual([envoyes[0].from, envoyes[0].to], ['Pixfeed <mgueffie@pixfeed.net>', 'contact@friendsofpresta.org']);
+      assert.match(envoyes[0].html, /Je migre des boutiques PrestaShop\.[\s\S]*<p>Marc Gueffie<br>PixFeed<\/p>/);
+      assert.match(envoyes[0].messageId, /@pixfeed\.net>$/);
+    } finally {
+      for (const [k, v] of Object.entries(avant)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+  });
+});
