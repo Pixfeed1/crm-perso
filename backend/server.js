@@ -100,6 +100,12 @@ app.get('/widget/chat.js', (req, res) => {
   res.set({ 'Cross-Origin-Resource-Policy': 'cross-origin', 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
   res.sendFile(path.join(__dirname, 'public', 'widget', 'chat.js'));
 });
+app.get('/widget/logo-pixfeed.png', async (req, res) => {
+  const f = await require('./services/widgetLogo').logo().catch(() => null);
+  if (!f) return res.status(404).end();
+  res.set({ 'Cross-Origin-Resource-Policy': 'cross-origin', 'Cache-Control': 'public, max-age=86400' });
+  return res.sendFile(f);
+});
 app.use('/api/public/chat', require('./routes/chatPublicRoutes'));
 
 // Middleware standard

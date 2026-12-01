@@ -259,3 +259,40 @@ test('temps réel entre processus : un message écrit ailleurs arrive au widget 
     } finally { client && client.release(true); }
   });
 });
+
+test('logo du widget servi par le CRM : copie du fichier du site, sinon téléchargement, PNG vérifié', async () => {
+  const fs = require('fs'), os = require('os'), path = require('path');
+  const L = require('../services/widgetLogo');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'logo-'));
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('donnees')]);
+  // Fichier du WordPress sur le même serveur : copié, aucun téléchargement.
+  fs.writeFileSync(path.join(dir, 'site.png'), png);
+  let appels = 0;
+  const get = async () => { appels++; return { status: 200, data: png }; };
+  assert.equal(await L.logo({ cache: path.join(dir, 'cache1.png'), fichier: path.join(dir, 'site.png'), get }), path.join(dir, 'cache1.png'));
+  assert.deepEqual([fs.readFileSync(path.join(dir, 'cache1.png')).equals(png), appels], [true, 0]);
+  // Pas de fichier local : téléchargé une fois, puis servi depuis la copie.
+  assert.equal(await L.logo({ cache: path.join(dir, 'cache2.png'), fichier: path.join(dir, 'absent.png'), get }), path.join(dir, 'cache2.png'));
+  await L.logo({ cache: path.join(dir, 'cache2.png'), fichier: path.join(dir, 'absent.png'), get });
+  assert.equal(appels, 1);
+  // Autre chose qu'un PNG (page d'erreur, HTML) : refusé, rien de gardé.
+  assert.equal(await L.logo({ cache: path.join(dir, 'cache3.png'), fichier: path.join(dir, 'absent.png'), get: async () => ({ status: 200, data: Buffer.from('<html>oups</html>') }) }), null);
+  assert.equal(fs.existsSync(path.join(dir, 'cache3.png')), false);
+});
+
+test('texte « disponible » : nouvelle valeur par défaut, ancienne valeur enregistrée remplacée, texte personnalisé gardé', { skip: !hasDb() && 'TEST_DATABASE_URL absent' }, async () => {
+  await withSchema('chat_textes', async ({ pool }) => {
+    const db = { pool };
+    await base(pool);
+    await C.ecrireReglages(db, { disponibilite: { mode: 'disponible' } });
+    assert.equal((await C.configPublique(db)).entete, 'En ligne, réponse en général dans les 5 minutes');
+    await pool.query(`INSERT INTO chat_reglages (cle, valeur) VALUES ('textes', $1)`, [JSON.stringify({ ...C.DEFAUTS.textes, dispo: "En ligne, réponse en général dans l'heure" })]);
+    assert.equal(await C.migrerTextes(db), 1);
+    assert.equal((await C.configPublique(db)).entete, 'En ligne, réponse en général dans les 5 minutes');
+    await C.ecrireReglages(db, { textes: { dispo: 'Je réponds vite' } });
+    assert.equal(await C.migrerTextes(db), 0);
+    assert.equal((await C.configPublique(db)).entete, 'Je réponds vite');
+    await C.ecrireReglages(db, { disponibilite: { mode: 'indisponible' } });
+    assert.equal((await C.configPublique(db)).entete, 'Nous vous répondons dès notre retour');
+  });
+});

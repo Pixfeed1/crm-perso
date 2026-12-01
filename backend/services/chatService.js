@@ -131,7 +131,7 @@ const DEFAUTS = {
   textes: {
     titre: "L'équipe PixFeed",
     accueil: 'Bonjour. Une question ? Écrivez-nous ici, sans compte ni rendez-vous.',
-    dispo: "En ligne, réponse en général dans l'heure",
+    dispo: 'En ligne, réponse en général dans les 5 minutes',
     hors_dispo: 'Nous vous répondons dès notre retour',
     demande_contact: 'Merci, votre message est bien arrivé. Laissez votre email ou votre téléphone : si vous quittez la page, la réponse vous y sera envoyée.',
   },
@@ -560,9 +560,17 @@ async function purger(db) {
   return { conversations, messages, conservation_mois: r.conservation_mois };
 }
 
+// Texte « disponible » encore à l'ancienne valeur par défaut (enregistré tel quel depuis les Réglages) : nouvelle
+// valeur. Un texte personnalisé n'est jamais touché.
+async function migrerTextes(db) {
+  await assurerTables(db.pool);
+  const r = await db.pool.query(`UPDATE chat_reglages SET valeur = jsonb_set(valeur, '{dispo}', to_jsonb($1::text)), maj_le = NOW()
+      WHERE cle = 'textes' AND valeur->>'dispo' = $2`, [DEFAUTS.textes.dispo, "En ligne, réponse en général dans l'heure"]);
+  return r.rowCount;
+}
 function start(db) {
   const cron = require('node-cron');
-  assurerTables(db.pool).catch((e) => console.error('[Messagerie] tables :', e.message));
+  assurerTables(db.pool).then(() => migrerTextes(db)).catch((e) => console.error('[Messagerie] tables :', e.message));
   ecouter(db).catch((e) => console.error('[Messagerie] écoute :', e.message));
   cron.schedule('* * * * *', () => envoyerEmailsAbsents(db).catch((e) => console.error('[Messagerie] emails :', e.message)), { timezone: 'Europe/Paris' });
   cron.schedule('12 4 * * *', () => purger(db).then((r) => { if (r.conversations) console.log(`[Messagerie] purge : ${r.conversations} conversation(s), ${r.messages} message(s)`); }).catch((e) => console.error('[Messagerie] purge :', e.message)), { timezone: 'Europe/Paris' });
@@ -572,5 +580,5 @@ module.exports = {
   assurerTables, lireReglages, ecrireReglages, disponible, configPublique, originesAutorisees, nettoyer, lireContact,
   ouvrir, envoyerVisiteur, contactVisiteur, lirePublic, attendrePublic, marquerLuVisiteur, conversationDuVisiteur, toucher,
   lierFiche, lister, compteur, detail, repondre, changerStatut, supprimer, reponses, enregistrerReponse, supprimerReponse,
-  envoyerEmailsAbsents, purger, start, ecouter, attendreCrm, abonner, versionCourante, messagesPublics, TEXTE_MAX, DEFAUTS,
+  envoyerEmailsAbsents, purger, start, ecouter, migrerTextes, attendreCrm, abonner, versionCourante, messagesPublics, TEXTE_MAX, DEFAUTS,
 };

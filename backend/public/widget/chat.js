@@ -50,7 +50,8 @@
     P + '.pfc-panel{position:fixed;right:24px;bottom:24px;z-index:2147483001;width:380px;max-height:min(640px,calc(100vh - 48px));max-height:min(640px,calc(100dvh - 48px));display:none;flex-direction:column;background:#fff;border-radius:22px;box-shadow:0 24px 60px rgba(15,23,42,.25);overflow:hidden;font-family:"Plus Jakarta Sans",system-ui,sans-serif;color:#0f172a;text-align:left}',
     P + '.pfc-panel.open{display:flex}',
     P + '.pfc-head{background:#0f172a;color:#fff;padding:18px 20px;display:flex;align-items:center;gap:12px}',
-    P + '.pfc-av{width:40px;height:40px;border-radius:50%;background:#fff;display:flex;align-items:center;justify-content:center;flex:none}',
+    P + '.pfc-av{width:40px;height:40px;border-radius:50%;background:#fff;display:flex;align-items:center;justify-content:center;flex:none;overflow:hidden}',
+    P + '.pfc-av img{width:26px!important;height:26px!important;min-width:0!important;max-width:none!important;object-fit:contain!important;display:block;border:0!important;margin:0!important;padding:0!important;box-shadow:none!important;border-radius:0!important}',
     P + '.pfc-head h4{margin:0;font:600 16px "Sora",system-ui,sans-serif;color:#fff;line-height:1.3}',
     P + '.pfc-head p{margin:2px 0 0;font-size:13px;color:#cbd5e1;line-height:1.4}',
     P + '.pfc-close{margin-left:auto;background:none;border:0;color:#fff;font-size:24px;line-height:1;cursor:pointer;padding:4px}',
@@ -117,7 +118,11 @@
 
     ui.panneau = el('div', 'pfc-panel'); ui.panneau.setAttribute('role', 'dialog'); ui.panneau.setAttribute('aria-label', 'Discuter avec PixFeed');
     var tete = el('div', 'pfc-head');
-    var av = el('div', 'pfc-av'); av.innerHTML = ICONES.logo; tete.appendChild(av);
+    // Logo PixFeed servi par le CRM (jamais depuis le WordPress) ; repli sur l'icône si l'image ne vient pas.
+    var av = el('div', 'pfc-av');
+    var logo = el('img'); logo.src = BASE + '/widget/logo-pixfeed.png'; logo.alt = 'PixFeed'; logo.width = 26; logo.height = 26; logo.decoding = 'async';
+    logo.addEventListener('error', function () { av.innerHTML = ICONES.logo; });
+    av.appendChild(logo); tete.appendChild(av);
     var t = el('div'); ui.titre = el('h4', null, "L'équipe PixFeed"); ui.entete = el('p', null, ''); t.appendChild(ui.titre); t.appendChild(ui.entete); tete.appendChild(t);
     var fermer = el('button', 'pfc-close', '×'); fermer.type = 'button'; fermer.setAttribute('aria-label', 'Fermer'); fermer.addEventListener('click', fermerPanneau); tete.appendChild(fermer);
     ui.panneau.appendChild(tete);
