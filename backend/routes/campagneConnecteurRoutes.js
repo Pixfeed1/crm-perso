@@ -3,6 +3,7 @@
 const express = require('express');
 const crypto = require('crypto');
 const C = require('../services/campagneConnecteur');
+const FI = require('../services/financesConnecteur');
 
 const router = express.Router();
 router.use((req, res, next) => {
@@ -23,7 +24,8 @@ const ACTIONS = {
   lister: C.lister, lire: C.lire, ligne: C.ligne, prospects: C.prospects, crawls: C.crawls,
   creer: C.creer, modifier: C.modifier, ajouter: C.ajouter, 'modifier-ligne': C.modifierLigne, regenerer: C.regenerer,
   reanalyser: C.reanalyser, reprendre: C.reprendre, 'test-ab': C.testAb, piloter: C.piloter, boite: C.boiteReception,
-  'agences-bodacc': C.agencesBodacc, 'trancher-site-agence': C.trancherSiteAgence, prestataires: C.prestataires, 'prestataire-prospects': C.prestataireProspects, 'prestataire-campagne': C.prestataireCampagne,
+  'agences-bodacc': C.agencesBodacc,
+  'abonnements-lister': FI.listerAbonnements, 'abonnement-gerer': FI.gererAbonnement, 'contrat-maintenance-gerer': FI.gererContratMaintenance, 'trancher-site-agence': C.trancherSiteAgence, prestataires: C.prestataires, 'prestataire-prospects': C.prestataireProspects, 'prestataire-campagne': C.prestataireCampagne,
   marches: C.marches, 'marche-suivre': C.marcheSuivre,
   'reddit-annonces': C.annoncesReddit, 'reddit-marquer': C.marquerReddit, 'reddit-regles': C.reglesReddit,
   // Portefeuille (crawl, prospects, clients, signaux AFNIC) : mêmes actions que les boutons de l'interface.

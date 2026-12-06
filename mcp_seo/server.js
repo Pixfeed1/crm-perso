@@ -548,6 +548,24 @@ function buildServer() {
     async (a) => compactJson(await campagnes('clients-lister', a))
   );
   server.tool(
+    'lister_abonnements',
+    "Lecture seule. Abonnements (onglet Finances) et contrats de maintenance, tous ou d'un client (client_id) : montant, périodicité, premier prélèvement, formule, jour de prélèvement, statut, état du prélèvement Stripe (billing_status) ; « verrou » quand un prélèvement Stripe est en cours.",
+    { client_id: z.number().int().optional() },
+    async (a) => compactJson(await campagnes('abonnements-lister', a))
+  );
+  server.tool(
+    'gerer_abonnement',
+    "ÉCRITURE (CRM seulement ; simulation=true par défaut = aperçu avant → après, rien écrit ; simulation=false pour enregistrer). Abonnement de l'onglet Finances : action=creer (client_id, label, amount_eur requis ; interval month|year, interval_count, first_billing_date AAAA-MM-JJ, conditions cond_intro / cond_included / cond_excluded / cond_modalites), action=modifier (id + champs à changer), action=supprimer (id). Aucune action Stripe : jamais de lien de paiement, de prélèvement ni d'email (ça reste dans Finances). Prélèvement Stripe en cours : montant, périodicité et premier prélèvement verrouillés, suppression refusée (résilier d'abord dans Finances). client_id : lister_clients.",
+    { action: z.enum(['creer', 'modifier', 'supprimer']), id: z.number().int().optional(), client_id: z.number().int().optional(), label: z.string().optional(), amount_eur: z.number().optional(), interval: z.enum(['month', 'year']).optional(), interval_count: z.number().int().optional(), first_billing_date: z.string().optional(), cond_intro: z.string().optional(), cond_included: z.string().optional(), cond_excluded: z.string().optional(), cond_modalites: z.string().optional(), simulation: z.boolean().optional() },
+    async (a) => compactJson(await campagnes('abonnement-gerer', a))
+  );
+  server.tool(
+    'gerer_contrat_maintenance',
+    "ÉCRITURE (CRM seulement ; simulation=true par défaut = aperçu avant → après, rien écrit ; simulation=false pour enregistrer). Contrat de maintenance (onglet Maintenance) : action=creer (site_name requis ; client_id, site_url, contract_start_date AAAA-MM-JJ, plan Essentiel|Professionnel|Sur mesure, monthly_amount, billing_day 1-28, report_frequency mensuel|trimestriel|aucun, status active|paused|cancelled, hosting_provider, admin_url, wordpress_version, php_version, notes) ou action=modifier (id + champs à changer). Pas de suppression ici. Aucune action Stripe (le mandat SEPA s'envoie depuis l'onglet Maintenance). Prélèvement Stripe en cours : montant et jour de prélèvement verrouillés, annulation refusée (résilier d'abord).",
+    { action: z.enum(['creer', 'modifier']), id: z.number().int().optional(), client_id: z.number().int().optional(), site_name: z.string().optional(), site_url: z.string().optional(), contract_start_date: z.string().optional(), plan: z.enum(['Essentiel', 'Professionnel', 'Sur mesure']).optional(), monthly_amount: z.number().optional(), billing_day: z.number().int().optional(), report_frequency: z.enum(['mensuel', 'trimestriel', 'aucun']).optional(), status: z.enum(['active', 'paused', 'cancelled']).optional(), hosting_provider: z.string().optional(), admin_url: z.string().optional(), wordpress_version: z.string().optional(), php_version: z.string().optional(), notes: z.string().optional(), simulation: z.boolean().optional() },
+    async (a) => compactJson(await campagnes('contrat-maintenance-gerer', a))
+  );
+  server.tool(
     'lire_client',
     "Lecture seule. Fiche client complète : coordonnées, relation, notes, 20 derniers échanges, contrats de maintenance, abonnements, factures (statut, reste à payer, échéance), devis, projets, affaires.",
     { id: z.number().int() },
