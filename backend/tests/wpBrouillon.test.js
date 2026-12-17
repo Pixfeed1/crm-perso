@@ -482,10 +482,10 @@ test('mise à jour par remplacements : contenu actuel, empreinte, occurrences, b
   });
 });
 
-test('relecture : règles d\'application (unique, hors balises, source exigée pour un fait, champ présent)', () => {
+test('relecture : règles d\'application (unique, hors balises, deux sources pour un fait ou un retrait, champ présent)', () => {
   const champs = { titre: 'Le guide 2025', titre_seo: undefined, meta: 'Une méta.', contenu: '<!-- wp:paragraph --><p>Blender 3.6 gère le mocap. Le guide 2025 est complet.</p><!-- /wp:paragraph --><p class="guide">x</p>' };
   const { champs: c, appliquees, non_appliquees: non } = relecture.appliquer(champs, [
-    { type: 'fait', champ: 'contenu', avant: 'Blender 3.6', apres: 'Blender 4.2', source: 'https://www.blender.org/download/releases/4-2/' },
+    { type: 'fait', champ: 'contenu', avant: 'Blender 3.6', apres: 'Blender 4.2', sources: ['https://www.blender.org/download/releases/4-2/', 'https://www.blendernation.com/2024/07/16/blender-4-2-lts/'] },
     { type: 'fait', champ: 'contenu', avant: 'gère le mocap', apres: 'gère tout', source: '' },
     { type: 'langue', champ: 'titre', avant: '2025', apres: '2026' },
     { type: 'langue', champ: 'contenu', avant: 'guide', apres: 'Guide' },
@@ -495,14 +495,17 @@ test('relecture : règles d\'application (unique, hors balises, source exigée p
     { type: 'langue', champ: 'meta', avant: 'Une méta.', apres: 'Une méta corrigée.' },
   ]);
   assert.deepEqual(appliquees.map((x) => x.avant), ['Blender 3.6', '2025', 'Une méta.']);
+  const { contestes } = relecture.appliquer(champs, [
+    { type: 'fait', champ: 'contenu', avant: 'gère le mocap', apres: 'gère tout', source: '' },
+    { type: 'retrait', champ: 'contenu', avant: 'complet.</p>', apres: 'complet.' },
+  ]);
+  assert.deepEqual(contestes.map((x) => [x.type, x.extrait]), [['fait_conteste', 'gère le mocap'], ['fait_conteste', 'complet.</p>']], 'sans deux sources : signalés, jamais appliqués');
   assert.equal(c.contenu.includes('Blender 4.2 gère le mocap'), true);
   assert.equal(c.titre, 'Le guide 2026'); assert.equal(c.meta, 'Une méta corrigée.');
   const pourquoi = Object.fromEntries(non.map((x) => [x.avant, x.pourquoi]));
-  assert.match(pourquoi['gère le mocap'], /sans source/);
   assert.match(pourquoi.guide, /2 fois/);
   assert.match(pourquoi['wp:paragraph'], /balise|présent/);
   assert.match(pourquoi.x, /champ absent/);
-  assert.match(pourquoi['complet.</p>'], /balise/);
 });
 
 test('relecture dans prepare_draft : corrections appliquées au brouillon, une seule relecture, échec bloquant, désactivable', opts, async () => {
@@ -526,17 +529,20 @@ test('relecture dans prepare_draft : corrections appliquées au brouillon, une s
       const d = await nouveauDepot(db, { 'manifeste-wp.json': { ...manifeste(), slug: 'essai-relecture' } });
       const sim = await preparer(db, { depot: d.depot, simulation: true });
       assert.deepEqual(sim.erreurs, [], JSON.stringify(sim.erreurs));
-      assert.equal(sim.relecture.corrections_appliquees.length, 4);
-      assert.equal(sim.relecture.signalements.length, 1);
+      // Le retrait « invérifiable » et le fait à une seule source deviennent des faits contestés, sans correction.
+      assert.equal(sim.relecture.corrections_appliquees.length, 2);
+      assert.deepEqual(sim.relecture.signalements.map((x) => x.type), ['style', 'fait_conteste', 'fait_conteste']);
+      assert.equal(sim.relecture.faits_contestes, 2);
+      assert.ok(sim.avertissements.some((a) => /2 fait\(s\) contesté\(s\)/.test(a.message)));
       assert.ok(sim.avertissements.some((a) => a.source === 'relecture'));
       const ec = await preparer(db, { depot: d.depot, simulation: false });
       assert.equal(appels, 1, 'la simulation et l\'écriture partagent la même relecture');
       assert.equal(ec.relecture.reprise_du_resultat_precedent, true);
       const post = W.posts.get(ec.id);
       assert.ok(post.content.includes('il sera supprimé après la vérification'));
-      assert.ok(!post.content.includes('Il montre chaque type de bloc demandé'));
+      assert.ok(post.content.includes('Il montre chaque type de bloc demandé'), 'retrait sans deux sources : texte gardé');
       assert.equal(post.outils_yoast.titre, 'Essai du brouillon préparé par Claude');
-      assert.match(post.outils_yoast.meta, /galerie photo/);
+      assert.doesNotMatch(post.outils_yoast.meta, /galerie photo/, 'fait à une seule source : non corrigé');
       // échec du relecteur : bloqué, rien écrit ; relecture=false : préparé avec un avertissement
       relecture.definirAppel(async () => { throw new Error('API indisponible'); });
       const d2 = await nouveauDepot(db, { 'manifeste-wp.json': { ...manifeste(), slug: 'essai-relecture-2' }, 'contenu.html': fs.readFileSync(path.join(ESSAI, 'contenu.html'), 'utf8') + '\n<!-- wp:paragraph --><p>Autre.</p><!-- /wp:paragraph -->' });

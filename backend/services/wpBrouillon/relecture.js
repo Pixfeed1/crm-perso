@@ -9,8 +9,14 @@
 // - relecture incrémentale d'un article déjà relu (même url_origine, ou même slug / titre en mode nouveau) : seuls
 //   les paragraphes modifiés sont relus, avec la liste des affirmations déjà vérifiées et leurs sources ; les
 //   paragraphes inchangés gardent leur verdict ;
-// - recherche web à filtrage dynamique (web_search_20260209), plafonnée : 10 par relecture complète, 5 en
-//   incrémentale (RELECTURE_RECHERCHES_MAX, RELECTURE_RECHERCHES_PARTIELLE) ; plafond atteint → INCOMPLET ;
+// - recherche web à filtrage dynamique (web_search_20260209), plafonnée selon le dépôt : 10 s'il contient du texte
+//   nouveau (création, mise à jour par contenu complet, ou un remplacement de plus de SEUIL_TEXTE_NOUVEAU
+//   caractères), 5 pour une correction mécanique (RELECTURE_RECHERCHES_TEXTE_NOUVEAU, RELECTURE_RECHERCHES_CORRECTION) ;
+// - priorité au texte nouveau (« après » des remplacements, passages modifiés en incrémentale) : l'ancien texte n'est
+//   vérifié qu'avec les recherches restantes ; seules les affirmations non vérifiées du texte nouveau rendent la
+//   relecture INCOMPLÈTE (celles de l'ancien texte : non_verifiees_ancien_texte, sans blocage) ;
+// - fait ou retrait appliqué seulement avec deux sources indépendantes (deux domaines) ; sinon signalement
+//   « fait_conteste » (extrait, ce qui a été trouvé, sources), rien n'est changé dans le texte ;
 // - partie fixe (consignes, charte, identité) en premier, en cache une heure ; l'article ensuite ;
 // - compteur : jetons d'entrée, de sortie, lus et écrits en cache, recherches, coût en tête du rapport ; mail
 //   quand une journée dépasse le seuil (20 $ par défaut, réglable : node scripts/relectures.js --alerte 30).
@@ -23,7 +29,12 @@ const path = require('path');
 const crypto = require('crypto');
 
 const MODELE = () => process.env.RELECTURE_MODELE || 'claude-opus-5-5';
-const RECHERCHES = { complete: () => Number(process.env.RELECTURE_RECHERCHES_MAX) || 10, incrementale: () => Number(process.env.RELECTURE_RECHERCHES_PARTIELLE) || 5 };
+// Quota de recherches web selon le dépôt : texte nouveau, ou correction mécanique seulement.
+const SEUIL_TEXTE_NOUVEAU = 200;   // caractères de texte (balises retirées) dans un « après » : au-delà, texte nouveau
+const RECHERCHES = {
+  texte_nouveau: () => Number(process.env.RELECTURE_RECHERCHES_TEXTE_NOUVEAU) || 10,
+  correction: () => Number(process.env.RELECTURE_RECHERCHES_CORRECTION) || 5,
+};
 const PART_MAX_INCREMENTALE = 0.5;   // plus de la moitié des paragraphes modifiés : relecture complète
 // Prix publics par million de jetons (entrée, sortie, lecture de cache, écriture de cache 5 min et 1 h) et par recherche.
 const PRIX = {
@@ -64,12 +75,14 @@ Tu reçois le titre, le titre SEO, la méta description et le contenu HTML (bloc
 
 1. FAITS. Relève chaque affirmation vérifiable : chiffre, caractéristique technique, compatibilité, version, prix, date, nom de produit, d'entreprise ou de personne, citation. Vérifie-la par la recherche web, sur des sources fiables (fabricant, documentation officielle, éditeur, presse spécialisée).
    - Confirmée : rien à faire.
-   - Contredite par une source : correction de type "fait", avec l'URL de la source dans "source".
-   - Introuvable ou douteuse : correction de type "retrait" : reformule le passage SANS le détail douteux, sans rien ajouter. Explique dans "raison" ce que tu n'as pas pu confirmer.
+   - Contredite : correction de type "fait" SEULEMENT si au moins DEUX sources indépendantes (deux sites différents) concordent ; leurs URL dans "sources". De même, un "retrait" (passage reformulé sans le détail faux, sans rien ajouter) exige deux sources indépendantes qui montrent que l'affirmation est fausse.
+   - Une seule source contredit une affirmation précise (nom de modèle, liste de modèles compatibles, date, nom de produit ou de version, prix), ou l'affirmation est introuvable : AUCUNE correction. Ajoute un signalement de type "fait_conteste" avec l'extrait, ce que tu as trouvé ("trouve") et la ou les sources ("sources").
+   NOM EMPLOYÉ PAR LA MARQUE : un nom de produit, de logiciel ou de version que la marque emploie elle-même sur l'un de ses sites officiels (site commercial, aide, réseaux officiels) est valide, même si une autre page officielle emploie un autre libellé. Ne le corrige pas.
    N'introduis JAMAIS une information qui ne vient pas d'une source que tu cites.
    Procédures et réglages (noms exacts des menus et des options, étapes, autorisations demandées par une appli, comportement d'un mode) : vérifie-les dans l'aide officielle de l'éditeur (Apple, Google, Microsoft, éditeur de l'appli…), c'est là que se cachent les erreurs.
    Ordre : commence par les affirmations à risque (procédures, réglages, autorisations, chiffres, compatibilités, prix, dates), puis le reste.
-   Si tes recherches ne suffisent pas pour tout vérifier, NE déclare PAS confirmé ce que tu n'as pas vérifié : liste-le dans "non_verifiees".
+   PASSAGES NOUVEAUX : si le message en donne la liste (texte nouveau ou modifié d'une mise à jour), tes recherches vont D'ABORD à leurs affirmations ; le reste du texte (ancien texte) n'est vérifié qu'avec les recherches qui restent.
+   Si tes recherches ne suffisent pas pour tout vérifier, NE déclare PAS confirmé ce que tu n'as pas vérifié : liste-le dans "non_verifiees" (affirmation d'un passage nouveau, ou de tout le texte s'il n'y a pas de liste de passages nouveaux) ou dans "non_verifiees_ancien_texte" (affirmation de l'ancien texte).
    RECHERCHE WEB : elle sert UNIQUEMENT à ces faits (prix, dates, versions, chiffres, caractéristiques, compatibilités, citations, procédures). Jamais pour la langue, la cohérence, le style, la charte ou la voix : ces contrôles se font sur le texte seul. Ton budget de recherches est donné dans le message : une recherche peut vérifier plusieurs affirmations voisines. Une affirmation de la liste « DÉJÀ VÉRIFIÉES » ne se recherche pas de nouveau.
    Chaque affirmation confirmée par une source va dans "verifiees", avec l'URL de la source.
 2. LANGUE. Fautes d'orthographe, de grammaire, d'accord, de conjugaison, de typographie française : correction de type "langue". Ne touche ni au style ni au ton.
@@ -89,9 +102,10 @@ Règles de chaque correction :
 Réponds UNIQUEMENT par un objet JSON valide, sans texte autour :
 {${charte ? `"style":{"tics":[{"extrait":"…","regle":"5.1","proposition":"avant → après"}],"intertitres":[{"intertitre":"…","proposition":"…"}],"chiffres_sans_analyse":[{"extrait":"…","manque":"…"}],"statut":"OK|STYLE À REVOIR"},
  "voix":{"parties":[{"partie":"introduction|<intertitre>","regard":{"present":true,"citation":"…"},"vecu":{"present":false,"citation":"…"},"exemple":{"present":true},"independance":{"present":false,"sans_objet":true},"registre":{"present":true},"sel":{"present":false,"sans_objet":true}}],"statut":"OK|À REPRENDRE","explication":"…"},
- ` : ''}"corrections":[{"type":"fait|retrait|langue|coherence","champ":"contenu|titre|titre_seo|meta","avant":"…","apres":"…","raison":"…","source":"https://… ou vide"}],
- "signalements":[{"type":"style|structure|coherence|fait|autre","extrait":"…","remarque":"…"}],
+ ` : ''}"corrections":[{"type":"fait|retrait|langue|coherence","champ":"contenu|titre|titre_seo|meta","avant":"…","apres":"…","raison":"…","sources":["https://… (deux sites différents pour un fait ou un retrait)"]}],
+ "signalements":[{"type":"fait_conteste|style|structure|coherence|fait|autre","extrait":"…","remarque":"…","trouve":"(fait_conteste) ce que dit la source","sources":["https://…"]}],
  "non_verifiees":[{"extrait":"…","raison":"quota de recherches atteint, ou aucune source trouvée"}],
+ "non_verifiees_ancien_texte":[{"extrait":"…","raison":"…"}],
  "verifiees":[{"affirmation":"…","source":"https://…"}],
  "affirmations":{"relevees":0,"confirmees":0,"corrigees":0,"retirees":0,"non_verifiees":0},
  "resume":"deux phrases au plus"}${texteCharte(charte)}`;
@@ -182,19 +196,37 @@ function plagesBalises(html) {
 const occurrences = (s, sous) => { const pos = []; let i = s.indexOf(sous); while (i >= 0) { pos.push(i); i = s.indexOf(sous, i + 1); } return pos; };
 const INTERDIT = /[<>]|\{\{|<!--|\[\/?[a-z_][\w-]*[\s\]]/i;
 
-/** Applique les corrections sûres ; renvoie { champs corrigés, appliquees, non_appliquees }. */
+// Domaine d'une source (sous-domaines et « www. » ignorés : support.apple.com et apple.com sont la même source).
+function domaineSource(u) {
+  let h;
+  try { h = new URL(u).hostname.toLowerCase().replace(/^www\./, ''); } catch { return null; }
+  const p = h.split('.');
+  return p.length > 2 && /^(co|com|gouv|org|net|ac|gov|edu)$/.test(p[p.length - 2]) && p[p.length - 1].length === 2 ? p.slice(-3).join('.') : p.slice(-2).join('.');
+}
+const sourcesDe = (c) => [...new Set([].concat(Array.isArray(c.sources) ? c.sources : [], c.source || []).map((u) => String(u).trim()).filter((u) => /^https?:\/\//.test(u)))];
+
+/**
+ * Applique les corrections sûres ; renvoie { champs corrigés, appliquees, non_appliquees, contestes }.
+ * Un fait ou un retrait sans deux sources indépendantes (deux domaines) n'est jamais appliqué : il devient un
+ * signalement « fait_conteste » (contestes).
+ */
 function appliquer(champs, corrections) {
   const sortie = { ...champs };
-  const appliquees = [], nonAppliquees = [];
+  const appliquees = [], nonAppliquees = [], contestes = [];
   for (const c of Array.isArray(corrections) ? corrections : []) {
-    const x = { type: c.type, champ: c.champ, avant: String(c.avant || ''), apres: String(c.apres ?? ''), raison: c.raison || undefined, source: /^https?:\/\//.test(c.source || '') ? c.source : undefined };
+    const sources = sourcesDe(c);
+    const x = { type: c.type, champ: c.champ, avant: String(c.avant || ''), apres: String(c.apres ?? ''), raison: c.raison || undefined, source: sources[0], sources: sources.length > 1 ? sources : undefined };
     const refus = (pourquoi) => nonAppliquees.push({ ...x, pourquoi });
     if (!TYPES_CORRECTION.includes(x.type)) { refus('type inconnu'); continue; }
     if (!CHAMPS.includes(x.champ)) { refus('champ inconnu'); continue; }
+    if ((x.type === 'fait' || x.type === 'retrait') && new Set(sources.map(domaineSource).filter(Boolean)).size < 2) {
+      contestes.push({ type: 'fait_conteste', champ: x.champ, extrait: x.avant, correction_proposee: x.apres || '(retrait)', trouve: c.trouve || c.raison || undefined, sources,
+        remarque: `${x.type === 'fait' ? 'correction' : 'retrait'} proposé avec ${sources.length ? 'une seule source' : 'aucune source'} indépendante : rien n'est changé, à vérifier` });
+      continue;
+    }
     if (typeof sortie[x.champ] !== 'string' || !sortie[x.champ]) { refus('champ absent de l\'article'); continue; }
     if (!x.avant.trim()) { refus('extrait vide'); continue; }
     if (x.avant === x.apres) { refus('aucun changement'); continue; }
-    if (x.type === 'fait' && !x.source) { refus('fait corrigé sans source : non appliqué'); continue; }
     if (INTERDIT.test(x.avant) || INTERDIT.test(x.apres)) { refus('touche à une balise, un shortcode ou un marqueur'); continue; }
     const texte = sortie[x.champ];
     const pos = occurrences(texte, x.avant);
@@ -203,7 +235,7 @@ function appliquer(champs, corrections) {
     sortie[x.champ] = texte.slice(0, pos[0]) + x.apres + texte.slice(pos[0] + x.avant.length);
     appliquees.push(x);
   }
-  return { champs: sortie, appliquees, non_appliquees: nonAppliquees };
+  return { champs: sortie, appliquees, non_appliquees: nonAppliquees, contestes };
 }
 
 // Une citation est-elle bien dans le texte (balises et entités retirées, blancs fusionnés, apostrophes unifiées) ?
@@ -292,14 +324,18 @@ function ligneCout(mode, c, usd, extra = '') {
 }
 
 // Message de l'article : budget de recherches, affirmations déjà vérifiées, puis l'article ou les seuls passages modifiés.
-function messageArticle({ champs, mode, aRelire, deja, maxR, precedente }) {
+function messageArticle({ champs, mode, aRelire, deja, maxR, precedente, nouveaux = [] }) {
   const l = [`BUDGET : au plus ${maxR} recherche(s) web pour cette relecture.`];
+  if (mode !== 'incrementale' && nouveaux.length) {
+    l.push('', 'PASSAGES NOUVEAUX OU MODIFIÉS de cette mise à jour (recherches d\'abord sur leurs affirmations ; le reste du texte est l\'ancien texte, vérifié avec les recherches restantes ; ce qui n\'est pas vérifié va dans "non_verifiees" pour ces passages, dans "non_verifiees_ancien_texte" pour le reste) :');
+    for (const t of nouveaux.slice(0, 40)) l.push(`- ${t.length > 700 ? `${t.slice(0, 700)}…` : t}`);
+  }
   if (deja.length) {
     l.push('', 'DÉJÀ VÉRIFIÉES lors d\'une relecture précédente (ne pas les rechercher de nouveau ; les reprendre telles quelles dans "verifiees" si elles figurent encore dans le texte) :');
     for (const v of deja) l.push(`- ${v.affirmation}${v.source ? ` (source : ${v.source})` : ''}`);
   }
   if (mode === 'incrementale') {
-    l.push('', `RELECTURE PARTIELLE : l'article a déjà été relu le ${new Date(precedente.created_at).toLocaleDateString('fr-FR', { timeZone: 'Europe/Paris' })}. Seuls les passages ci-dessous ont changé depuis. Relis UNIQUEMENT ces passages (faits, langue, cohérence avec le plan de l'article, style selon la charte) ; les autres paragraphes gardent leur verdict. Les extraits « avant » se copient dans ces passages. Ne rends pas la section « voix » ("voix": null).`,
+    l.push('', `RELECTURE PARTIELLE : l'article a déjà été relu le ${new Date(precedente.created_at).toLocaleDateString('fr-FR', { timeZone: 'Europe/Paris' })}. Seuls les passages ci-dessous ont changé depuis : ce sont les passages nouveaux, et tes recherches vont à leurs affirmations. Relis UNIQUEMENT ces passages (faits, langue, cohérence avec le plan de l'article, style selon la charte) ; les autres paragraphes gardent leur verdict. Les extraits « avant » se copient dans ces passages. Ne rends pas la section « voix » ("voix": null).`,
       '', `PLAN DE L'ARTICLE : ${champs.titre || ''}${intertitres(champs.contenu).map((t) => `\n- ${t}`).join('')}`, '', 'PASSAGES MODIFIÉS :');
     for (const x of aRelire) l.push('', `[${x.champ === 'contenu' ? 'contenu' : x.champ.toUpperCase().replace('_', ' ')}]`, x.html);
     return l.join('\n');
@@ -321,7 +357,8 @@ function fusionner(prec, neuf, champs, inchange, charte) {
   return {
     corrections,
     signalements: [...(p.signalements || []).filter((x) => dans(x, 'extrait')), ...(neuf.signalements || [])],
-    non_verifiees: [...(p.non_verifiees || []).filter((x) => dans(x, 'extrait')), ...(neuf.non_verifiees || [])],
+    non_verifiees: [...(neuf.non_verifiees || [])],
+    non_verifiees_ancien_texte: [...(p.non_verifiees || []), ...(p.non_verifiees_ancien_texte || [])].filter((x) => dans(x, 'extrait')).concat(neuf.non_verifiees_ancien_texte || []),
     verifiees,
     style: charte ? { statut: tics.length > seuil ? 'STYLE À REVOIR' : 'OK', tics, intertitres: [...(ps.intertitres || []).filter((x) => dans(x, 'intertitre')), ...(ns.intertitres || [])], chiffres_sans_analyse: [...(ps.chiffres_sans_analyse || []).filter((x) => dans(x, 'extrait')), ...(ns.chiffres_sans_analyse || [])] } : undefined,
     voix: p.voix ? { ...p.voix, explication: [p.voix.explication, 'voix reprise de la relecture précédente (relecture incrémentale)'].filter(Boolean).join(' ; ') } : neuf.voix,
@@ -375,14 +412,34 @@ const enCours = new Map();   // empreinte → relecture en cours (un second appe
 async function relire({ db = null, domaine, champs, charte = null, site_id = null, depot_id = null, repere = null, manifeste = null }) {
   const empreinte = sha(stable([MODELE(), charte ? [charte.site_id, charte.version] : null, manifeste, champs.titre, champs.titre_seo, champs.meta, champs.contenu]));
   if (enCours.has(empreinte)) { await enCours.get(empreinte).catch(() => {}); }
-  const tache = relireUneFois({ db, domaine, champs, charte, site_id, depot_id, repere, empreinte });
+  const tache = relireUneFois({ db, domaine, champs, charte, site_id, depot_id, repere, empreinte, manifeste });
   enCours.set(empreinte, tache);
   try { return await tache; } finally { if (enCours.get(empreinte) === tache) enCours.delete(empreinte); }
 }
 
-async function relireUneFois({ db, domaine, champs, charte, site_id, depot_id, repere, empreinte }) {
+/**
+ * Ce que le dépôt apporte de nouveau : création ou mise à jour par contenu complet (tout le texte est nouveau), ou
+ * mise à jour par remplacements (seuls les « après » sont nouveaux ; texte nouveau si l'un dépasse
+ * SEUIL_TEXTE_NOUVEAU caractères, sinon correction mécanique). Sans manifeste : tout est nouveau.
+ */
+function analyserDepot(m) {
+  if (!m || typeof m !== 'object' || !Array.isArray(m.remplacements)) return { texte_nouveau: true, passages_nouveaux: [] };
+  const apres = m.remplacements.map((r) => texteBrut(r && r.apres)).filter((t) => t.length >= 2);
+  return { texte_nouveau: apres.some((t) => t.length > SEUIL_TEXTE_NOUVEAU), passages_nouveaux: apres, par_remplacements: true };
+}
+// Non vérifiées réparties : texte nouveau (bloque) ou ancien texte (signalé). nouveaux : textes des passages
+// nouveaux ; liste vide = tout le texte est nouveau.
+function repartirNonVerifiees(brut, nouveaux) {
+  const toutes = [...(Array.isArray(brut.non_verifiees) ? brut.non_verifiees : []), ...(Array.isArray(brut.non_verifiees_ancien_texte) ? brut.non_verifiees_ancien_texte : [])].filter((x) => x && typeof x === 'object');
+  if (!nouveaux.length) return { nouveau: toutes, ancien: [] };
+  const estNouveau = (x) => { const e = texteBrut(x.extrait).replace(/…$/, '').trim(); return !!e && nouveaux.some((t) => t.includes(e) || (e.length > 30 && e.includes(t))); };
+  return { nouveau: toutes.filter(estNouveau), ancien: toutes.filter((x) => !estNouveau(x)) };
+}
+
+async function relireUneFois({ db, domaine, champs, charte, site_id, depot_id, repere, empreinte, manifeste = null }) {
   if (db) await assurerTables(db.pool);
   const segs = segments(champs);
+  const depot = analyserDepot(manifeste);
   // 1. Même contenu déjà relu : rapport enregistré, aucun appel.
   const deja = db ? (await db.pool.query("SELECT * FROM seo_relectures WHERE empreinte = $1 AND resultat IS NOT NULL AND mode <> 'reprise' ORDER BY id DESC LIMIT 1", [empreinte])).rows[0] : null;
   let brut, mode, conso = consoVide(), usd = 0, precedente = null, aRelire = segs, extra = '';
@@ -402,8 +459,8 @@ async function relireUneFois({ db, domaine, champs, charte, site_id, depot_id, r
     } else {
       mode = memeCadre && aRelire.length <= segs.length * PART_MAX_INCREMENTALE ? 'incrementale' : 'complete';
       if (mode === 'complete') aRelire = segs;
-      const maxR = RECHERCHES[mode]();
-      const message = messageArticle({ champs, mode, aRelire, deja: depuisVerifiees, maxR, precedente });
+      const maxR = depot.texte_nouveau ? RECHERCHES.texte_nouveau() : RECHERCHES.correction();
+      const message = messageArticle({ champs, mode, aRelire, deja: depuisVerifiees, maxR, precedente, nouveaux: depot.passages_nouveaux });
       let neuf;
       try { neuf = await appeler({ domaine, champs, charte, mode, message, a_relire: aRelire.map((x) => x.html), deja_verifiees: depuisVerifiees, recherches_max: maxR }); }
       catch (e) {
@@ -416,10 +473,15 @@ async function relireUneFois({ db, domaine, champs, charte, site_id, depot_id, r
       brut = mode === 'incrementale' ? fusionner(precedente.resultat, neuf, champs, segs.filter((x) => connus.has(x.h)).map((x) => x.texte).join(' '), charte) : { ...neuf, conso: undefined };
       delete brut.conso;
       brut.recherches_max = maxR;
+      // Texte nouveau : les passages relus en incrémentale, sinon les « après » des remplacements (vide : tout).
+      const rep = repartirNonVerifiees(brut, mode === 'incrementale' ? aRelire.map((x) => x.texte) : depot.passages_nouveaux);
+      brut.non_verifiees = rep.nouveau;
+      brut.non_verifiees_ancien_texte = rep.ancien;
+      brut.tout_nouveau = mode === 'complete' && !depot.passages_nouveaux.length;
       if (mode === 'incrementale') extra = `, ${aRelire.length} paragraphe(s) sur ${segs.length} relu(s)`;
     }
   }
-  const { champs: corriges, appliquees, non_appliquees: nonAppliquees } = appliquer(champs, brut.corrections);
+  const { champs: corriges, appliquees, non_appliquees: nonAppliquees, contestes } = appliquer(champs, brut.corrections);
   // Paragraphes connus pour la prochaine fois : tels que déposés et tels que corrigés.
   const connusApres = [...new Set([...segs.map((x) => x.h), ...segments(corriges).map((x) => x.h)])];
   const ligne = db ? await enregistrer(db, {
@@ -428,16 +490,21 @@ async function relireUneFois({ db, domaine, champs, charte, site_id, depot_id, r
   }) : null;
   const erreurs = (brut.diagnostic && brut.diagnostic.erreurs_recherche) || [];
   const nonVerifiees = Array.isArray(brut.non_verifiees) ? brut.non_verifiees : [];
-  const maxR = brut.recherches_max || RECHERCHES.complete();
+  const nonVerifieesAncien = Array.isArray(brut.non_verifiees_ancien_texte) ? brut.non_verifiees_ancien_texte : [];
+  const signalements = [...(Array.isArray(brut.signalements) ? brut.signalements : []), ...contestes];
+  const maxR = brut.recherches_max || RECHERCHES.texte_nouveau();
   const quota = erreurs.includes('max_uses_exceeded');
   const texte = texteBrut(corriges.contenu);
   const rapport = {
     cout: ligneCout(mode, conso, usd, extra),
     consommation: { mode, depot: depot_id || undefined, relecture_id: ligne ? ligne.id : undefined, jetons_entree: conso.entree, jetons_sortie: conso.sortie, jetons_lus_en_cache: conso.cache_lu, jetons_ecrits_en_cache: conso.cache_ecrit_5m + conso.cache_ecrit_1h, recherches: conso.recherches || 0, recherches_max: mode === 'complete' || mode === 'incrementale' ? maxR : undefined, cout_usd: usd },
-    complete: !quota && !nonVerifiees.length,
+    // INCOMPLÈTE : une affirmation du texte nouveau non vérifiée ; quota atteint quand tout le texte est nouveau
+    // (création, contenu complet). L'ancien texte non vérifié ne bloque pas.
+    complete: !nonVerifiees.length && !(quota && brut.tout_nouveau !== false),
     ...(charte ? { charte_version: charte.version, style: lireStyle(brut.style, texte) || { statut: 'NON RENDU', tics: [] }, voix: lireVoix(brut.voix, texte) || { statut: 'À REPRENDRE', explication: 'passe « voix » non rendue par le relecteur', parties: [] } } : {}),
-    quota_atteint: quota ? `les ${maxR} recherches web prévues pour cette relecture ont toutes servi : les affirmations restantes sont listées dans non_verifiees` : undefined,
+    quota_atteint: quota ? `les ${maxR} recherches web prévues pour cette relecture ont toutes servi : les affirmations restantes sont listées dans non_verifiees (texte nouveau) et non_verifiees_ancien_texte` : undefined,
     non_verifiees: nonVerifiees.length ? nonVerifiees : undefined,
+    non_verifiees_ancien_texte: nonVerifieesAncien.length ? nonVerifieesAncien : undefined,
     modele: brut.modele || MODELE(),
     reprise_du_resultat_precedent: mode === 'reprise' || mode === 'sans_changement' || undefined,
     resume: brut.resume,
@@ -447,7 +514,8 @@ async function relireUneFois({ db, domaine, champs, charte, site_id, depot_id, r
     erreurs_recherche: erreurs.length ? erreurs : undefined,
     corrections_appliquees: appliquees,
     corrections_non_appliquees: nonAppliquees.length ? nonAppliquees : undefined,
-    signalements: Array.isArray(brut.signalements) && brut.signalements.length ? brut.signalements : undefined,
+    signalements: signalements.length ? signalements : undefined,
+    faits_contestes: signalements.filter((x) => x && x.type === 'fait_conteste').length || undefined,
   };
   return { champs: corriges, rapport };
 }
@@ -469,4 +537,4 @@ async function reglerAlerte(db, usd) {
   return n;
 }
 
-module.exports = { relire, appliquer, definirAppel, definirClient, appelReel, definirMail, SYSTEME, texteCharte, segments, cout, bilan, reglerAlerte, assurerTables, PRIX };
+module.exports = { relire, appliquer, analyserDepot, repartirNonVerifiees, domaineSource, SEUIL_TEXTE_NOUVEAU, RECHERCHES, messageArticle, definirAppel, definirClient, appelReel, definirMail, SYSTEME, texteCharte, segments, cout, bilan, reglerAlerte, assurerTables, PRIX };

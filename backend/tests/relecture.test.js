@@ -63,7 +63,7 @@ test('mémoire : même contenu jamais relu deux fois, appels simultanés, relect
       if (x.mode === 'complete') return { corrections: [{ type: 'langue', champ: 'contenu', avant: 'graphistes 3D', apres: 'graphistes 3D (modélisation, rendu)' }],
         non_verifiees: [{ extrait: 'Sa mémoire unifiée monte à 128 Go.', raison: 'quota' }], verifiees: [{ affirmation: 'Mac Studio M4 Max à 2 499 €', source: 'https://www.apple.com/fr/shop/buy-mac/mac-studio' }],
         affirmations: { relevees: 3, confirmees: 1 }, resume: 'relu', modele: 'claude-opus-5-5', conso: conso(120000, 6000, 0, 9, 15000) };
-      return { corrections: [{ type: 'fait', champ: 'contenu', avant: '3 999 €', apres: '4 199 €', source: 'https://www.apple.com/fr/' }], verifiees: [], affirmations: { relevees: 1 }, resume: 'un passage relu', modele: 'claude-opus-5-5', conso: conso(9000, 1500, 14000, 1) };
+      return { corrections: [{ type: 'fait', champ: 'contenu', avant: '3 999 €', apres: '4 199 €', sources: ['https://www.apple.com/fr/', 'https://www.lesnumeriques.com/mac-studio'] }], verifiees: [], affirmations: { relevees: 1 }, resume: 'un passage relu', modele: 'claude-opus-5-5', conso: conso(9000, 1500, 14000, 1) };
     });
     try {
       const base = { db, domaine: 'jurojin.net', site_id: 2, repere: 'url:https://jurojin.net/mac-studio', manifeste: { mode: 'mise_a_jour', url_origine: 'https://jurojin.net/mac-studio', titre: 'Mac Studio' } };
@@ -89,13 +89,14 @@ test('mémoire : même contenu jamais relu deux fois, appels simultanés, relect
       await Promise.all([R.relire({ ...autre, depot_id: 300, champs: champs(ARTICLE.replace('Mac Studio', 'Mac Mini')) }), R.relire({ ...autre, depot_id: 300, champs: champs(ARTICLE.replace('Mac Studio', 'Mac Mini')) })]);
       assert.equal(appels.length, 2, 'le second appel attend le premier');
 
-      // 3. Même article, une phrase modifiée : relecture incrémentale (1 paragraphe sur 8), 5 recherches au plus,
+      // 3. Même article, une phrase modifiée : relecture incrémentale (1 paragraphe sur 8) ; contenu redéposé en entier
+      //    (pas de remplacements) : texte nouveau, 10 recherches au plus ;
       //    affirmations déjà vérifiées transmises avec leurs sources ; les verdicts des paragraphes inchangés restent.
       const modifie = ARTICLE.replace('coûte 2 499 € en France.', 'coûte 3 999 € en France avec 128 Go.');
       const r3 = await R.relire({ ...base, depot_id: 203, champs: champs(modifie) });
       assert.equal(appels.length, 3);
       const x = appels[2];
-      assert.deepEqual([x.mode, x.recherches_max, x.a_relire.length], ['incrementale', 5, 1]);
+      assert.deepEqual([x.mode, x.recherches_max, x.a_relire.length], ['incrementale', 10, 1]);
       assert.match(x.a_relire[0], /3 999 €/);
       assert.match(x.message, /DÉJÀ VÉRIFIÉES[\s\S]*- Mac Studio M4 Max à 2 499 € \(source : https:\/\/www\.apple\.com\/fr\/shop\/buy-mac\/mac-studio\)/);
       assert.match(x.message, /RELECTURE PARTIELLE[\s\S]*PLAN DE L'ARTICLE : Mac Studio M4 Max : pour qui \?\n- Pour qui \?[\s\S]*PASSAGES MODIFIÉS :/);
@@ -103,7 +104,7 @@ test('mémoire : même contenu jamais relu deux fois, appels simultanés, relect
       assert.match(r3.rapport.cout, /^Relecture incrémentale : 0,08 \$ \(9 000 jetons d'entrée, 1 500 en sortie, 14 000 lus en cache, 0 écrits en cache, 1 recherche\(s\) web, 1 paragraphe\(s\) sur 8 relu\(s\)\)$/);
       assert.match(r3.champs.contenu, /4 199 €/, 'correction nouvelle appliquée');
       assert.match(r3.champs.contenu, /graphistes 3D \(modélisation, rendu\)/, 'correction du paragraphe inchangé gardée');
-      assert.equal(r3.rapport.non_verifiees.length, 1, 'non vérifiée d\'un paragraphe inchangé : toujours signalée');
+      assert.deepEqual([r3.rapport.non_verifiees, r3.rapport.non_verifiees_ancien_texte.length, r3.rapport.complete], [undefined, 1, true], 'non vérifiée d\'un paragraphe inchangé : ancien texte, signalée sans bloquer');
 
       // Texte corrigé redéposé tel quel (seul le manifeste change) : aucun paragraphe nouveau, aucun appel.
       const r4 = await R.relire({ ...base, manifeste: { ...base.manifeste, categories: ['Mac'] }, depot_id: 204, champs: r3.champs });
@@ -133,4 +134,98 @@ test('mémoire : même contenu jamais relu deux fois, appels simultanés, relect
       assert.deepEqual([der.depot_id, Number(der.cout), der.erreur], [208, 0.23, 'réponse du relecteur sans JSON']);
     } finally { R.definirAppel(null); R.definirMail(async () => {}); }
   });
+});
+
+// ---------- règles du 17/12 : priorité au texte nouveau, quota, faits contestés, nom employé par la marque ----------
+const LISTE = P('Le mode Bureau fonctionne sur les iPhone 13, 14 et 15.');
+const ANCIEN = [P('Le téléphone est sorti en 2021 et reste vendu en France.'), LISTE, P('Son écran mesure 6,1 pouces.')].join('\n\n');
+const NOUVEAU = 'La mise à jour iOS 18.2 ajoute un mode Bureau qui transforme l\'iPhone en poste de travail : clavier, souris et écran externe sont reconnus dès le branchement, et les applications de bureautique passent en fenêtres redimensionnables, sans réglage particulier.';
+const relireSans = (args) => R.relire({ db: null, domaine: 'pixfeed.net', ...args });
+
+test('1. priorité au texte nouveau : liste des passages nouveaux, non vérifiées réparties, seule la première bloque', async () => {
+  const appels = [];
+  const contenu = `${ANCIEN}\n\n${P(NOUVEAU)}`;
+  const manifeste = { mode: 'mise_a_jour', url_origine: 'https://pixfeed.net/mode-bureau/', remplacements: [{ avant: 'x', apres: P(NOUVEAU) }] };
+  R.definirAppel(async (x) => {
+    appels.push(x);
+    return {
+      corrections: [], verifiees: [], resume: 'relu', diagnostic: { erreurs_recherche: ['max_uses_exceeded'] },
+      // Le relecteur range mal une affirmation : le CRM la reclasse d'après les passages nouveaux.
+      non_verifiees: [{ extrait: 'Son écran mesure 6,1 pouces.', raison: 'quota' }, { extrait: 'clavier, souris et écran externe sont reconnus dès le branchement', raison: 'quota' }],
+    };
+  });
+  try {
+    const r = await relireSans({ champs: champs(contenu), manifeste });
+    assert.match(appels[0].message, /PASSAGES NOUVEAUX OU MODIFIÉS[\s\S]*- la mise à jour ios 18\.2 ajoute un mode bureau/i);
+    assert.deepEqual(r.rapport.non_verifiees.map((x) => x.extrait), ['clavier, souris et écran externe sont reconnus dès le branchement']);
+    assert.deepEqual(r.rapport.non_verifiees_ancien_texte.map((x) => x.extrait), ['Son écran mesure 6,1 pouces.']);
+    assert.equal(r.rapport.complete, false, 'une affirmation du texte nouveau non vérifiée : INCOMPLÈTE');
+    assert.match(r.rapport.quota_atteint, /non_verifiees \(texte nouveau\) et non_verifiees_ancien_texte/);
+    // Seul l'ancien texte reste non vérifié (quota atteint) : relecture complète.
+    R.definirAppel(async () => ({ corrections: [], verifiees: [], resume: 'relu', diagnostic: { erreurs_recherche: ['max_uses_exceeded'] }, non_verifiees: [{ extrait: 'Son écran mesure 6,1 pouces.', raison: 'quota' }] }));
+    const r2 = await relireSans({ champs: champs(contenu.replace('2021', '2022')), manifeste });
+    assert.deepEqual([r2.rapport.complete, r2.rapport.non_verifiees, r2.rapport.non_verifiees_ancien_texte.length], [true, undefined, 1]);
+    // Création (tout le texte est nouveau) : quota atteint = INCOMPLÈTE, comme avant.
+    const r3 = await relireSans({ champs: champs(contenu.replace('2021', '2023')), manifeste: { mode: 'nouveau', titre: 'x' } });
+    assert.deepEqual([r3.rapport.complete, r3.rapport.non_verifiees.length, r3.rapport.non_verifiees_ancien_texte], [false, 1, undefined]);
+  } finally { R.definirAppel(null); }
+});
+
+test('2. quota : 10 recherches avec du texte nouveau, 5 pour une correction mécanique (seuil réglable)', async () => {
+  assert.equal(R.SEUIL_TEXTE_NOUVEAU, 200);
+  assert.deepEqual([R.RECHERCHES.texte_nouveau(), R.RECHERCHES.correction()], [10, 5]);
+  const court = 'Le mode Bureau fonctionne sur les iPhone 14 et 15.';
+  assert.deepEqual(R.analyserDepot({ mode: 'nouveau' }), { texte_nouveau: true, passages_nouveaux: [] });
+  assert.equal(R.analyserDepot({ mode: 'mise_a_jour', contenu: 'contenu.html' }).texte_nouveau, true, 'contenu complet redéposé');
+  assert.equal(R.analyserDepot({ mode: 'mise_a_jour', remplacements: [{ avant: 'a', apres: P(court) }] }).texte_nouveau, false, 'correction mécanique');
+  assert.equal(R.analyserDepot({ mode: 'mise_a_jour', remplacements: [{ avant: 'a', apres: P(court) }, { avant: 'b', apres: P(NOUVEAU) }] }).texte_nouveau, true, 'un remplacement de plus de 200 caractères');
+  assert.ok(NOUVEAU.length > 200 && court.length < 200);
+  const quotas = [];
+  R.definirAppel(async (x) => { quotas.push(x.recherches_max); return { corrections: [], verifiees: [], resume: 'ok' }; });
+  try {
+    await relireSans({ champs: champs('<p>Création.</p>'), manifeste: { mode: 'nouveau' } });
+    await relireSans({ champs: champs('<p>Grande mise à jour.</p>'), manifeste: { mode: 'mise_a_jour', remplacements: [{ avant: 'a', apres: NOUVEAU }] } });
+    await relireSans({ champs: champs('<p>Petite correction.</p>'), manifeste: { mode: 'mise_a_jour', remplacements: [{ avant: 'a', apres: court }] } });
+    assert.deepEqual(quotas, [10, 10, 5]);
+  } finally { R.definirAppel(null); }
+});
+
+test('3. une seule page d\'aide contredit une liste de modèles : signalement fait_conteste, aucune correction appliquée', async () => {
+  const contenu = ANCIEN;
+  const corriger = (sources) => R.definirAppel(async () => ({
+    corrections: [{ type: 'fait', champ: 'contenu', avant: 'iPhone 13, 14 et 15', apres: 'iPhone 14 et 15', raison: 'la page d\'aide ne cite pas l\'iPhone 13', trouve: 'Mode Bureau : iPhone 14 et modèles ultérieurs', sources },
+      { type: 'langue', champ: 'contenu', avant: 'reste vendu', apres: 'est toujours vendu' }],
+    verifiees: [], resume: 'relu',
+  }));
+  try {
+    corriger(['https://support.apple.com/fr-fr/120123']);
+    const r = await relireSans({ champs: champs(contenu) });
+    assert.ok(r.champs.contenu.includes('iPhone 13, 14 et 15'), 'liste de modèles inchangée');
+    assert.deepEqual(r.rapport.corrections_appliquees.map((x) => x.type), ['langue'], 'la correction de langue reste appliquée');
+    const s = r.rapport.signalements.find((x) => x.type === 'fait_conteste');
+    assert.deepEqual([s.extrait, s.correction_proposee, s.trouve, s.sources], ['iPhone 13, 14 et 15', 'iPhone 14 et 15', 'Mode Bureau : iPhone 14 et modèles ultérieurs', ['https://support.apple.com/fr-fr/120123']]);
+    assert.equal(r.rapport.faits_contestes, 1);
+    // Deux pages du même site (aide et site commercial d'Apple) : une seule source indépendante.
+    corriger(['https://support.apple.com/fr-fr/120123', 'https://www.apple.com/fr/ios/ios-18/']);
+    const r2 = await relireSans({ champs: champs(contenu.replace('2021', '2022')) });
+    assert.ok(r2.champs.contenu.includes('iPhone 13, 14 et 15'));
+    assert.equal(r2.rapport.faits_contestes, 1);
+    // Deux sources indépendantes qui concordent : la correction est appliquée.
+    corriger(['https://support.apple.com/fr-fr/120123', 'https://www.macg.co/ios/2026/12/mode-bureau']);
+    const r3 = await relireSans({ champs: champs(contenu.replace('2021', '2023')) });
+    assert.ok(r3.champs.contenu.includes('iPhone 14 et 15') && !r3.champs.contenu.includes('iPhone 13'));
+    assert.equal(r3.rapport.faits_contestes, undefined);
+    assert.deepEqual(r3.rapport.corrections_appliquees[0].sources, ['https://support.apple.com/fr-fr/120123', 'https://www.macg.co/ios/2026/12/mode-bureau']);
+    assert.deepEqual(['support.apple.com', 'www.apple.com', 'www.macg.co', 'actu.lefigaro.fr', 'www.bbc.co.uk'].map((h) => R.domaineSource(`https://${h}/x`)), ['apple.com', 'apple.com', 'macg.co', 'lefigaro.fr', 'bbc.co.uk']);
+  } finally { R.definirAppel(null); }
+});
+
+test('4. prompt : deux sources pour un fait précis, fait_conteste, nom employé par la marque, passages nouveaux', () => {
+  const s = R.SYSTEME('pixfeed.net');
+  assert.match(s, /correction de type "fait" SEULEMENT si au moins DEUX sources indépendantes/);
+  assert.match(s, /nom de modèle, liste de modèles compatibles, date, nom de produit ou de version, prix\), ou l'affirmation est introuvable : AUCUNE correction\. Ajoute un signalement de type "fait_conteste"/);
+  assert.match(s, /NOM EMPLOYÉ PAR LA MARQUE : un nom de produit, de logiciel ou de version que la marque emploie elle-même sur l'un de ses sites officiels \(site commercial, aide, réseaux officiels\) est valide, même si une autre page officielle emploie un autre libellé\. Ne le corrige pas\./);
+  assert.match(s, /PASSAGES NOUVEAUX : [\s\S]*D'ABORD/);
+  assert.match(s, /"non_verifiees_ancien_texte"/);
+  assert.match(s, /RECHERCHE WEB : elle sert UNIQUEMENT à ces faits/, 'consignes existantes gardées');
 });
