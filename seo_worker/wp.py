@@ -165,6 +165,7 @@ def _normalize_item(it, rest_base):
     return {
         "wp_id": it.get("id"),
         "url": url,
+        "link": it.get("link"),   # permalien tel que WordPress le sert (barre finale comprise)
         "title": _strip_html(title),
         "type": it.get("type") or rest_base,
         "category": category,
@@ -215,6 +216,42 @@ def _strip_html(s):
     # Retire les balises PUIS décode les entités HTML (&rsquo; &amp; &eacute; ...) que
     # WordPress stocke dans title.rendered, pour enregistrer un titre propre à la source.
     return html.unescape(re.sub(r"<[^>]+>", "", s or "")).strip()
+
+
+def check_status(url):
+    """Code HTTP final d'une page, redirections suivies, SANS télécharger le contenu (HEAD, repli GET en flux
+    si le serveur refuse HEAD). Renvoie meta = {status, final_url, hops, chain, loop, error}. Tolérant."""
+    meta = {"status": None, "final_url": None, "hops": 0, "chain": [], "loop": False, "error": None}
+    try:
+        r = _SESSION.head(url, timeout=config.HTTP_TIMEOUT, allow_redirects=True)
+        if r.status_code in (403, 405, 501):
+            r = _SESSION.get(url, timeout=config.HTTP_TIMEOUT, stream=True)
+            r.close()
+        meta["status"] = r.status_code
+        meta["final_url"] = r.url
+        meta["hops"] = len(r.history)
+        meta["chain"] = [{"url": h.url, "status": h.status_code} for h in r.history]
+    except requests.exceptions.TooManyRedirects:
+        meta["loop"] = True
+        meta["error"] = "redirect_loop"
+    except requests.exceptions.Timeout:
+        meta["error"] = "timeout"
+    except Exception as e:
+        meta["error"] = "request_error"
+        print(f"[wp] check_status {url}: {e}")
+    return meta
+
+
+def canonical_link(url, domain, canon):
+    """Lien interne ramené à l'adresse du site : http:// ou www. du même domaine -> schéma et hôte du site
+    (canon = (scheme, netloc)). Les autres sous-domaines (média, boutique…) restent distincts."""
+    if not url or not canon:
+        return url
+    p = urlparse(url)
+    host = p.netloc.lower()
+    if host in (domain, "www." + domain) and (p.scheme, host) != canon:
+        return f"{canon[0]}://{canon[1]}{p.path or '/'}"
+    return url
 
 
 def fetch_html(url):
@@ -437,8 +474,9 @@ def head_status(url):
         return None
 
 
-def extract_links(html, page_url, domain):
+def extract_links(html, page_url, domain, canon=None):
     """Liens internes (même domaine) sortant de la page. Renvoie [(to_url, anchor)].
+    canon = (scheme, netloc) du site : les variantes http:// / www. sont ramenées à l'adresse du site.
     Tolérant : toute erreur de parsing -> liste vide (jamais d'exception remontée)."""
     out = []
     seen = set()
@@ -456,7 +494,7 @@ def extract_links(html, page_url, domain):
             continue
         if _SKIP_EXT.search(absolute) or _SKIP_PATH.search(absolute):
             continue
-        to_url = normalize_url(absolute)
+        to_url = canonical_link(normalize_url(absolute), domain, canon)
         if not to_url or to_url == page_url:
             continue
         anchor = a.get_text(" ", strip=True)[:200] or ""

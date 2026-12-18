@@ -70,6 +70,117 @@ def classify_health(inlinks, pr_ratio, value_score):
     return "saine"
 
 
+# ---------- état HTTP des pages (supprimée, redirigée) ----------
+ETATS_MORTS = ("supprimee", "redirigee")
+
+
+def _meme_adresse(a, b):
+    """Même page à la barre finale, au schéma (http/https) et au « www. » près."""
+    def cle(u):
+        n = wp.normalize_url(u) or ""
+        n = n.split("://", 1)[-1]
+        return n[4:] if n.startswith("www.") else n
+    return cle(a) == cle(b)
+
+
+def etat_http(url, meta):
+    """État d'une page d'après son code HTTP final (redirections suivies).
+    Renvoie {etat, http_status, url_finale, redirige_vers}, ou None quand on ne peut pas conclure
+    (délai dépassé, boucle, erreur serveur, accès refusé) : l'état précédent est alors gardé.
+    - 404/410 -> supprimee ;
+    - redirection vers une AUTRE adresse -> redirigee (cible gardée) ;
+    - redirection vers la même adresse à la barre finale près -> active, url_finale = adresse servie."""
+    st = meta.get("status")
+    if meta.get("loop") or st is None:
+        return None
+    if st in (404, 410):
+        return {"etat": "supprimee", "http_status": st, "url_finale": None, "redirige_vers": None}
+    if st >= 500 or st in (401, 403, 429):
+        return None
+    final = meta.get("final_url") or url
+    if meta.get("hops") and not _meme_adresse(final, url):
+        chaine = meta.get("chain") or []
+        code = chaine[0].get("status") if chaine and chaine[0].get("status") else st  # 301/302 de la redirection
+        return {"etat": "redirigee", "http_status": code, "url_finale": None, "redirige_vers": final}
+    if 200 <= st < 300:
+        return {"etat": "active", "http_status": st, "url_finale": final, "redirige_vers": None}
+    return None
+
+
+def maj_etat(cur, site_id, url, e):
+    cur.execute(
+        """UPDATE seo_pages SET etat = %s, http_status = %s, url_finale = %s, redirige_vers = %s,
+                  etat_verifie_le = NOW(), updated_at = NOW()
+           WHERE site_id = %s AND url = %s""",
+        (e["etat"], e["http_status"], e["url_finale"], e["redirige_vers"], site_id, url),
+    )
+    if e["etat"] in ETATS_MORTS:
+        # Une page morte n'a plus de liens sortants (son contenu n'est plus servi).
+        cur.execute("DELETE FROM seo_links WHERE site_id = %s AND from_url = %s", (site_id, url))
+
+
+def canon_du_site(base):
+    p = urlparse(base)
+    return (p.scheme, p.netloc.lower())
+
+
+def fusionner_variantes_liens(cur, site_id, domain, canon):
+    """Liens internes écrits en http:// ou www. : ramenés à l'adresse du site (doublons fusionnés)."""
+    import re as _re
+    variante = r"^https?://(www\.)?" + _re.escape(domain) + r"(:[0-9]+)?(/|$)"
+    propre = "^" + _re.escape(f"{canon[0]}://{canon[1]}") + "(/|$)"
+    cur.execute(
+        """INSERT INTO seo_links (site_id, from_url, to_url, anchor)
+           SELECT site_id, from_url, regexp_replace(to_url, '^https?://[^/]+', %s), anchor
+             FROM seo_links WHERE site_id = %s AND to_url ~* %s AND to_url !~ %s
+           ON CONFLICT (site_id, from_url, to_url, anchor) DO NOTHING""",
+        (f"{canon[0]}://{canon[1]}", site_id, variante, propre),
+    )
+    cur.execute("DELETE FROM seo_links WHERE site_id = %s AND to_url ~* %s AND to_url !~ %s", (site_id, variante, propre))
+    return cur.rowcount
+
+
+def recalculer_sante(conn, site_id, home_url):
+    """PageRank et santé sur le graphe des pages VIVANTES : les liens vers (ou depuis) une page supprimée ou
+    redirigée ne comptent pas ; ces pages sortent du calcul (santé, PageRank, liens entrants vides)."""
+    cur = conn.cursor()
+    cur.execute(
+        """SELECT l.from_url, l.to_url FROM seo_links l
+            WHERE l.site_id = %s
+              AND NOT EXISTS (SELECT 1 FROM seo_pages d
+                               WHERE d.site_id = l.site_id AND d.url IN (l.from_url, l.to_url)
+                                 AND d.etat IN ('supprimee', 'redirigee'))""",
+        (site_id,),
+    )
+    edges = cur.fetchall()
+    pr, inlinks = pr_mod.compute(edges)
+    max_pr = max(pr.values()) if pr else 0.0
+    cur.execute("SELECT url, category, type FROM seo_pages WHERE site_id = %s AND COALESCE(etat, 'active') = 'active'", (site_id,))
+    rows = cur.fetchall()
+    for i, (url, category, ctype) in enumerate(rows, 1):
+        page_pr = float(pr.get(url, 0.0))
+        page_in = int(inlinks.get(url, 0))
+        ratio = (page_pr / max_pr) if max_pr > 0 else 0.0
+        value = value_for_category(category, url, ctype, home_url)
+        health = classify_health(page_in, ratio, value)
+        cur.execute(
+            """UPDATE seo_pages
+               SET internal_pagerank = %s, inlinks_count = %s, value_score = %s,
+                   health = %s, updated_at = NOW()
+               WHERE site_id = %s AND url = %s""",
+            (page_pr, page_in, value, health, site_id, url),
+        )
+        if i % config.COMMIT_BATCH == 0:
+            conn.commit()
+    cur.execute(
+        """UPDATE seo_pages SET health = NULL, internal_pagerank = NULL, inlinks_count = 0, updated_at = NOW()
+            WHERE site_id = %s AND etat IN ('supprimee', 'redirigee')""",
+        (site_id,),
+    )
+    conn.commit()
+    return edges
+
+
 def upsert_site(cur, site):
     cur.execute(
         """INSERT INTO seo_sites (domain, wp_base_url, gsc_property)
@@ -203,6 +314,7 @@ def crawl_site(conn, site, full=False, no_resume=False, job_id=None):
     domain = site["domain"]
     base = site["wp_base_url"].rstrip("/")
     home_url = wp.normalize_url(base)
+    canon = canon_du_site(base)
     site_id = upsert_site(cur, site)
     conn.commit()
 
@@ -248,13 +360,35 @@ def crawl_site(conn, site, full=False, no_resume=False, job_id=None):
         items = wp.list_content(base)
         total = len(items)
         print(f"\n=== {domain} (site_id={site_id}) mode={mode} — {total} contenus ===")
+        try:
+            n = fusionner_variantes_liens(cur, site_id, domain, canon)
+            conn.commit()
+            if n:
+                print(f"  {n} lien(s) http:// ou www. ramené(s) à l'adresse du site")
+        except Exception as fe:
+            conn.rollback()
+            print(f"[LIENS] fusion des variantes ignorée : {fe}")
 
         # Purge des pages/liens OBSOLÈTES : la liste REST est toujours complète, donc tout
         # ce qui n'y figure plus (anciens attachments, contenus supprimés) est retiré.
+        # Une page qui ne figure plus dans la liste n'est plus oubliée d'emblée : son code HTTP dit si elle est
+        # supprimée (404/410) ou redirigée, et elle reste en base avec cet état (les liens qui pointent encore
+        # vers elle sont signalés). Une page encore servie en 200 hors de la liste (ancienne pièce jointe…) est
+        # retirée comme avant ; sans réponse exploitable, elle attend le passage suivant.
         listed_urls = [it["url"] for it in items if it["url"]]
         if listed_urls:  # garde-fou : ne jamais purger si la liste REST est vide (échec listing)
             cur.execute("DELETE FROM seo_links WHERE site_id = %s AND from_url <> ALL(%s)", (site_id, listed_urls))
-            cur.execute("DELETE FROM seo_pages WHERE site_id = %s AND url <> ALL(%s)", (site_id, listed_urls))
+            cur.execute("SELECT url FROM seo_pages WHERE site_id = %s AND url <> ALL(%s) ORDER BY url LIMIT %s",
+                        (site_id, listed_urls, config.HORS_LISTE_MAX))
+            for (u,) in cur.fetchall():
+                time.sleep(config.POLITENESS_DELAY)
+                e = etat_http(u, wp.check_status(u))
+                if e is None:
+                    continue
+                if e["etat"] in ETATS_MORTS:
+                    maj_etat(cur, site_id, u, e)
+                else:
+                    cur.execute("DELETE FROM seo_pages WHERE site_id = %s AND url = %s", (site_id, u))
             conn.commit()
 
         if job_id is not None:
@@ -317,9 +451,22 @@ def crawl_site(conn, site, full=False, no_resume=False, job_id=None):
                     or not prev["has_desc"]
                     or trop_ancien
                 )
+                # Adresse demandée : le permalien tel que WordPress le sert (barre finale comprise).
+                adresse = item.get("link") or url
+                if not needs_parse:
+                    # Page non relue : vérification légère de son code HTTP final (sans télécharger la page).
+                    time.sleep(config.POLITENESS_DELAY)
+                    e = etat_http(url, wp.check_status(adresse))
+                    if e:
+                        maj_etat(cur, site_id, url, e)
                 if needs_parse:
                     time.sleep(config.POLITENESS_DELAY)  # politesse : ne pas marteler le site
-                    html, fetch_meta = wp.fetch_html(url)
+                    html, fetch_meta = wp.fetch_html(adresse)
+                    e = etat_http(url, fetch_meta)
+                    if e:
+                        maj_etat(cur, site_id, url, e)
+                    if e and e["etat"] in ETATS_MORTS:
+                        html = None  # contenu de la CIBLE d'une redirection : jamais attribué à cette page
                     if html:
                         parsed += 1
                         # Les champs lus via l'API REST font autorité sur le <head> rendu.
@@ -333,7 +480,7 @@ def crawl_site(conn, site, full=False, no_resume=False, job_id=None):
                         # Sinon (incrémental OU reprise) : delete/reload UNIQUEMENT de cette page.
                         if not full:
                             cur.execute("DELETE FROM seo_links WHERE site_id = %s AND from_url = %s", (site_id, url))
-                        for to_url, anchor in wp.extract_links(html, url, domain):
+                        for to_url, anchor in wp.extract_links(html, url, domain, canon):
                             cur.execute(
                                 """INSERT INTO seo_links (site_id, from_url, to_url, anchor)
                                    VALUES (%s, %s, %s, %s)
@@ -429,30 +576,9 @@ def crawl_site(conn, site, full=False, no_resume=False, job_id=None):
         )
         conn.commit()
 
-        # PageRank sur le GRAPHE ENTIER du site (reprise comprise).
-        cur.execute("SELECT from_url, to_url FROM seo_links WHERE site_id = %s", (site_id,))
-        edges = cur.fetchall()
-        pr, inlinks = pr_mod.compute(edges)
-        max_pr = max(pr.values()) if pr else 0.0
-
-        cur.execute("SELECT url, category, type FROM seo_pages WHERE site_id = %s", (site_id,))
-        rows = cur.fetchall()
-        for i, (url, category, ctype) in enumerate(rows, 1):
-            page_pr = float(pr.get(url, 0.0))
-            page_in = int(inlinks.get(url, 0))
-            ratio = (page_pr / max_pr) if max_pr > 0 else 0.0
-            value = value_for_category(category, url, ctype, home_url)
-            health = classify_health(page_in, ratio, value)
-            cur.execute(
-                """UPDATE seo_pages
-                   SET internal_pagerank = %s, inlinks_count = %s, value_score = %s,
-                       health = %s, updated_at = NOW()
-                   WHERE site_id = %s AND url = %s""",
-                (page_pr, page_in, value, health, site_id, url),
-            )
-            if i % config.COMMIT_BATCH == 0:
-                conn.commit()
-        conn.commit()
+        # PageRank et santé sur le graphe des pages vivantes (reprise comprise).
+        edges = recalculer_sante(conn, site_id, home_url)
+        pr = {u for e in edges for u in e}
 
         # Audit post-graphe (profondeur de crawl + cohérence sitemap), TOTALEMENT isolé :
         # les données de crawl/PageRank sont déjà commitées -> un souci d'audit ne fait jamais
@@ -809,7 +935,8 @@ def gsc_sync_site(conn, site, job_id=None):
         cur.execute("SELECT MAX(internal_pagerank) FROM seo_pages WHERE site_id = %s", (site_id,))
         max_pr = float(cur.fetchone()[0] or 0)
         cur.execute(
-            "SELECT url, category, type, internal_pagerank, inlinks_count FROM seo_pages WHERE site_id = %s",
+            "SELECT url, category, type, internal_pagerank, inlinks_count FROM seo_pages "
+            "WHERE site_id = %s AND COALESCE(etat, 'active') = 'active'",
             (site_id,),
         )
         pages = cur.fetchall()
@@ -1012,6 +1139,60 @@ def gsc_debug_site(conn, site, n=3):
             print(f"  JSON brut indisponible : {e}")
 
 
+def crawl_page(conn, site, target_url, job_id=None):
+    """Recrawl d'UNE page, tout de suite (lien posé, article remplacé, suppression) : code HTTP final, contenu et
+    liens sortants si elle est vivante, puis PageRank et santé du site recalculés. Résultat dans seo_jobs.result."""
+    cur = conn.cursor()
+    domain = site["domain"]
+    base = site["wp_base_url"].rstrip("/")
+    home_url = wp.normalize_url(base)
+    canon = canon_du_site(base)
+    site_id = site["id"]
+    cle = wp.canonical_link(wp.normalize_url(target_url or ""), domain, canon)
+    cur.execute(
+        "SELECT url, url_finale FROM seo_pages WHERE site_id = %s AND (url = %s OR rtrim(url, '/') = rtrim(%s, '/')) LIMIT 1",
+        (site_id, cle, cle or ""),
+    )
+    row = cur.fetchone()
+    if not row:
+        res = {"url": target_url, "erreur": "page inconnue du crawl (nouvelle page : elle sera ajoutée au crawl de nuit)"}
+        cur.execute("UPDATE seo_jobs SET result = %s WHERE id = %s", (json.dumps(res), job_id))
+        conn.commit()
+        return True
+    url, url_finale = row
+    html, fetch_meta = wp.fetch_html(url_finale or url)
+    e = etat_http(url, fetch_meta)
+    if e:
+        maj_etat(cur, site_id, url, e)
+    liens = None
+    if html and not (e and e["etat"] in ETATS_MORTS):
+        # Liens sortants relus ; les métadonnées SEO (lues aussi dans l'API WordPress) restent au crawl de nuit.
+        cur.execute("UPDATE seo_pages SET last_crawl = NOW(), updated_at = NOW() WHERE site_id = %s AND url = %s", (site_id, url))
+        cur.execute("DELETE FROM seo_links WHERE site_id = %s AND from_url = %s", (site_id, url))
+        liens = 0
+        for to_url, anchor in wp.extract_links(html, url, domain, canon):
+            cur.execute(
+                """INSERT INTO seo_links (site_id, from_url, to_url, anchor) VALUES (%s, %s, %s, %s)
+                   ON CONFLICT (site_id, from_url, to_url, anchor) DO NOTHING""",
+                (site_id, url, to_url, anchor or ""),
+            )
+            liens += 1
+    conn.commit()
+    recalculer_sante(conn, site_id, home_url)
+    cur.execute(
+        "SELECT COALESCE(etat, 'active'), http_status, url_finale, redirige_vers, health, inlinks_count FROM seo_pages WHERE site_id = %s AND url = %s",
+        (site_id, url),
+    )
+    etat, st, finale, cible, health, entrants = cur.fetchone()
+    res = {"url": finale or url, "etat": etat, "http_status": st, "redirige_vers": cible, "sante": health,
+           "liens_entrants": entrants, "liens_sortants": liens,
+           "note": None if e else "code HTTP non concluant (délai, erreur serveur) : état précédent gardé"}
+    cur.execute("UPDATE seo_jobs SET result = %s WHERE id = %s", (json.dumps(res), job_id))
+    conn.commit()
+    print(f"  page {url} : {etat} ({st}), santé {health}")
+    return True
+
+
 def site_by_id(conn, site_id):
     cur = conn.cursor()
     cur.execute("SELECT id, domain, wp_base_url, gsc_property, ga_property_id FROM seo_sites WHERE id = %s", (site_id,))
@@ -1102,7 +1283,9 @@ def serve():
                 continue
             print(f"[SEO] Job #{job['id']} {job['job_type']} -> {site['domain']}")
             try:
-                if job["job_type"] == "gsc_test":
+                if job["job_type"] == "crawl_page":
+                    ok = crawl_page(conn, site, job.get("target_url"), job_id=job["id"])
+                elif job["job_type"] == "gsc_test":
                     ok = gsc_test_job(conn, site, job.get("target_url"), job_id=job["id"])
                 elif job["job_type"] == "gsc_sync":
                     ok = gsc_sync_site(conn, site, job_id=job["id"])

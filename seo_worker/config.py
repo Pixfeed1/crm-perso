@@ -147,3 +147,7 @@ AUDIT_DESC_MAX = 160          # meta description trop longue au-dessus (notice)
 AUDIT_THIN_WORDS = 300        # contenu mince en dessous (avertissement)
 AUDIT_DEPTH_ALERT = 4         # profondeur de crawl >= N -> avertissement
 AUDIT_SITEMAP_HEAD_CAP = 100  # nb max de HEAD sur les orphelins sitemap (1 run, +politesse)
+
+# Pages connues qui ne figurent plus dans la liste REST : code HTTP vérifié (supprimée, redirigée) avant de les
+# oublier, au plus N par passage (le reste au passage suivant).
+HORS_LISTE_MAX = 300

@@ -313,6 +313,13 @@ const seoController = {
                AND NOT (indexation_status ILIKE '%indexed%' AND indexation_status NOT ILIKE '%not indexed%')
            )::int AS non_indexees,
            MAX(last_crawl) AS last_crawl
+         FROM seo_pages WHERE site_id = $1 AND COALESCE(etat, 'active') = 'active'`,
+        [siteId]
+      );
+      // Pages supprimées (404/410) ou redirigées : hors des compteurs de santé, comptées à part.
+      const mortes = await db.pool.query(
+        `SELECT COUNT(*) FILTER (WHERE etat = 'supprimee')::int AS pages_supprimees,
+                COUNT(*) FILTER (WHERE etat = 'redirigee')::int AS pages_redirigees
          FROM seo_pages WHERE site_id = $1`,
         [siteId]
       );
@@ -324,10 +331,10 @@ const seoController = {
                 COUNT(*) FILTER (WHERE gsc_synced_at IS NOT NULL)::int AS gsc_pages,
                 MAX(gsc_synced_at) AS gsc_synced_at,
                 COUNT(*) FILTER (WHERE gsc_position IS NOT NULL AND gsc_position BETWEEN 11 AND 20)::int AS quasi_victoires
-         FROM seo_pages WHERE site_id = $1`,
+         FROM seo_pages WHERE site_id = $1 AND COALESCE(etat, 'active') = 'active'`,
         [siteId]
       );
-      res.json({ ...pages.rows[0], total_links: links.rows[0].total_links, ...gsc.rows[0] });
+      res.json({ ...pages.rows[0], ...mortes.rows[0], total_links: links.rows[0].total_links, ...gsc.rows[0] });
     } catch (e) {
       console.error('[SEO] getOverview:', e.message);
       res.status(500).json({ message: 'Erreur serveur' });
@@ -344,9 +351,11 @@ const seoController = {
     const conds = ['site_id = $1'];
     const params = [siteId];
     if (req.query.health) { conds.push(`health = $${params.length + 1}`); params.push(req.query.health); }
+    // Pages supprimées ou redirigées : hors liste, sauf ?etat=tous (avec leur état).
+    if (req.query.etat !== 'tous') conds.push("COALESCE(etat, 'active') = 'active'");
     try {
       const { rows } = await db.pool.query(
-        `SELECT id, wp_id, url, title, type, category,
+        `SELECT id, wp_id, url, url_finale, etat, redirige_vers, title, type, category,
                 internal_pagerank::float AS internal_pagerank, inlinks_count,
                 value_score::float AS value_score, health, indexation_status, wp_modified_at, last_crawl,
                 gsc_clicks, gsc_impressions, gsc_position::float AS gsc_position, gsc_synced_at
@@ -372,7 +381,7 @@ const seoController = {
       const nodes = await db.pool.query(
         `SELECT url, title, internal_pagerank::float AS internal_pagerank, inlinks_count,
                 health, value_score::float AS value_score
-         FROM seo_pages WHERE site_id = $1
+         FROM seo_pages WHERE site_id = $1 AND COALESCE(etat, 'active') = 'active'
          ORDER BY internal_pagerank DESC NULLS LAST LIMIT ${limit}`,
         [siteId]
       );
@@ -638,6 +647,7 @@ const seoController = {
                 gsc_impressions, gsc_clicks, gsc_position::float AS gsc_position
          FROM seo_pages
          WHERE site_id = $1 AND COALESCE(gsc_impressions, 0) >= $2::int
+           AND COALESCE(etat, 'active') = 'active'
            AND (
              (gsc_position IS NOT NULL AND gsc_position BETWEEN 11 AND 50)
              OR COALESCE(inlinks_count, 0) <= 2
@@ -652,6 +662,7 @@ const seoController = {
       const donors = await db.pool.query(
         `SELECT url, title, category, tags, health, internal_pagerank::float AS internal_pagerank FROM seo_pages
          WHERE site_id = $1 AND internal_pagerank IS NOT NULL AND health IN ('reservoir', 'saine')
+           AND COALESCE(etat, 'active') = 'active'
            AND url !~* $2
          ORDER BY internal_pagerank DESC LIMIT 200`,
         [siteId, LEGAL_DONOR_REGEX]

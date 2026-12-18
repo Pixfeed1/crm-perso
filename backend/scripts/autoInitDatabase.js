@@ -2642,6 +2642,15 @@ async function ensureSeoTables(client) {
   // crawl (_embed déjà téléchargé). Servent au maillage par tags communs dans les suggestions.
   await client.query("ALTER TABLE seo_pages ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '[]'::jsonb;");
   await client.query('CREATE INDEX        IF NOT EXISTS idx_seo_pages_site_health ON seo_pages(site_id, health);');
+  // État HTTP vérifié à chaque crawl : active | supprimee (404/410) | redirigee (vers redirige_vers). Une page
+  // morte sort du PageRank, de la santé et des compteurs ; url_finale = l'adresse que le site sert vraiment
+  // (barre finale comprise), celle que les outils donnent (url reste la clé de rapprochement, sans barre).
+  await client.query("ALTER TABLE seo_pages ADD COLUMN IF NOT EXISTS etat VARCHAR(12) NOT NULL DEFAULT 'active';");
+  await client.query('ALTER TABLE seo_pages ADD COLUMN IF NOT EXISTS http_status INTEGER;');
+  await client.query('ALTER TABLE seo_pages ADD COLUMN IF NOT EXISTS url_finale TEXT;');
+  await client.query('ALTER TABLE seo_pages ADD COLUMN IF NOT EXISTS redirige_vers TEXT;');
+  await client.query('ALTER TABLE seo_pages ADD COLUMN IF NOT EXISTS etat_verifie_le TIMESTAMP;');
+  await client.query('CREATE INDEX        IF NOT EXISTS idx_seo_pages_site_etat ON seo_pages(site_id, etat);');
 
   await client.query(`
     CREATE TABLE IF NOT EXISTS seo_links (
@@ -2790,7 +2799,7 @@ async function ensureSeoTables(client) {
   // 'pagespeed' : mesure Core Web Vitals / PageSpeed Insights ; 'ga_sync' : Google Analytics.
   await client.query('ALTER TABLE seo_jobs DROP CONSTRAINT IF EXISTS seo_jobs_type_chk;');
   await client.query(
-    "ALTER TABLE seo_jobs ADD CONSTRAINT seo_jobs_type_chk CHECK (job_type IN ('crawl_full','crawl_incremental','gsc_sync','gsc_test','pagespeed','ga_sync','authority'));"
+    "ALTER TABLE seo_jobs ADD CONSTRAINT seo_jobs_type_chk CHECK (job_type IN ('crawl_full','crawl_incremental','crawl_page','gsc_sync','gsc_test','pagespeed','ga_sync','authority'));"
   );
   await client.query('ALTER TABLE seo_jobs DROP CONSTRAINT IF EXISTS seo_jobs_status_chk;');
   await client.query(

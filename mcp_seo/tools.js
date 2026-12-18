@@ -28,12 +28,13 @@ export async function getOpportunities(pool, siteId, minImpr = 20) {
   const maxPr = Number(maxRes.rows[0].max_pr) || 0;
 
   const cand = await pool.query(
-    `SELECT id, url, title, category, tags, health,
+    `SELECT id, url, url_finale, title, category, tags, health,
             internal_pagerank::float AS internal_pagerank, inlinks_count,
             value_score::float AS value_score,
             gsc_impressions, gsc_clicks, gsc_position::float AS gsc_position
      FROM seo_pages
      WHERE site_id = $1 AND COALESCE(gsc_impressions,0) >= $2::int
+       AND COALESCE(etat, 'active') = 'active'
        AND (
          (gsc_position IS NOT NULL AND gsc_position BETWEEN 11 AND 50)
          OR COALESCE(inlinks_count,0) <= 2
@@ -43,8 +44,9 @@ export async function getOpportunities(pool, siteId, minImpr = 20) {
   );
 
   const donors = await pool.query(
-    `SELECT url, title, category, tags, health, internal_pagerank::float AS internal_pagerank FROM seo_pages
+    `SELECT url, url_finale, title, category, tags, health, internal_pagerank::float AS internal_pagerank FROM seo_pages
      WHERE site_id = $1 AND internal_pagerank IS NOT NULL AND health IN ('reservoir','saine')
+       AND COALESCE(etat, 'active') = 'active'
        AND url !~* $2
      ORDER BY internal_pagerank DESC LIMIT 200`, [siteId, LEGAL_DONOR_REGEX]
   );
@@ -173,7 +175,7 @@ export async function getOpportunities(pool, siteId, minImpr = 20) {
       if (cat && norm(d.category) === cat) parts.push('même catégorie');
       const anchors = nQ > 0 ? (pageOverlap.get(rtrimSlash(d.url)).queries || []) : [];
       suggestions.push({
-        url: d.url, title: d.title,
+        url: d.url_finale || d.url, title: d.title,
         reason: parts.length ? parts.join(' · ')
           : isHomeUrl(d.url) ? "page d'accueil"
           : d.health === 'reservoir' ? 'réservoir' : 'page saine',
@@ -182,7 +184,7 @@ export async function getOpportunities(pool, siteId, minImpr = 20) {
       if (suggestions.length >= 5) break;
     }
     return {
-      url: p.url, title: p.title, category: p.category, tags: p.tags || [], score,
+      url: p.url_finale || p.url, title: p.title, category: p.category, tags: p.tags || [], score,
       gsc_impressions: p.gsc_impressions, gsc_clicks: p.gsc_clicks, gsc_position: pos,
       internal_pagerank: p.internal_pagerank, inlinks_count: p.inlinks_count, suggestions
     };
@@ -192,7 +194,7 @@ export async function getOpportunities(pool, siteId, minImpr = 20) {
 // ---- get_page_content : métadonnées + extrait de texte (pour le maillage sémantique) ----
 export async function getPageContent(pool, siteId, url) {
   const { rows } = await pool.query(
-    `SELECT p.url, p.title, p.type, p.category, p.tags, p.focus_keyword, p.seo_meta, i.data AS audit
+    `SELECT p.url, p.url_finale, p.etat, p.http_status, p.redirige_vers, p.title, p.type, p.category, p.tags, p.focus_keyword, p.seo_meta, i.data AS audit
      FROM seo_pages p LEFT JOIN seo_onpage_issues i ON i.site_id = p.site_id AND i.url = p.url
      WHERE p.site_id = $1 AND (p.url = $2 OR rtrim(p.url,'/') = rtrim($2,'/'))
      LIMIT 1`, [siteId, url]
@@ -202,7 +204,8 @@ export async function getPageContent(pool, siteId, url) {
   const meta = p.seo_meta || {};
   const audit = p.audit || {};
   return {
-    url: p.url,
+    url: p.url_finale || p.url,
+    ...(p.etat && p.etat !== 'active' ? { etat: p.etat, http_status: p.http_status, redirige_vers: p.redirige_vers || undefined } : {}),
     title: p.title,
     type: p.type,
     category: p.category,
@@ -218,14 +221,14 @@ export async function getPageContent(pool, siteId, url) {
 // ---- list_link_targets : cibles de maillage candidates (CPT de contenu) ----
 export async function listLinkTargets(pool, siteId, category = null) {
   const { rows } = await pool.query(
-    `SELECT url, title, category, tags, type, internal_pagerank::float AS internal_pagerank
+    `SELECT url, url_finale, title, category, tags, type, internal_pagerank::float AS internal_pagerank
      FROM seo_pages
-     WHERE site_id = $1 AND type = ANY($2)
+     WHERE site_id = $1 AND type = ANY($2) AND COALESCE(etat, 'active') = 'active'
        AND ($3::text IS NULL OR lower(category) = lower($3))
      ORDER BY internal_pagerank DESC NULLS LAST
      LIMIT 500`, [siteId, TARGET_TYPES, category]
   );
-  return rows.map((r) => ({ url: r.url, title: r.title, slug: slugOf(r.url), category: r.category, tags: r.tags || [], type: r.type }));
+  return rows.map((r) => ({ url: r.url_finale || r.url, title: r.title, slug: slugOf(r.url), category: r.category, tags: r.tags || [], type: r.type }));
 }
 
 // ---- get_page_keywords : requêtes GSC d'une page (fenêtre glissante) ----
@@ -289,9 +292,9 @@ export async function getPositionContext(pool, siteId, url, days = 28) {
 
 // ---- get_site_overview : vue d'ensemble du site (santé, maillage, GSC 28j) ----
 export async function getSiteOverview(pool, siteId) {
-  const [pages, links, gsc] = await Promise.all([
+  const [pages, links, gsc, mortes, liensMorts] = await Promise.all([
     pool.query(
-      `SELECT COUNT(*)::int AS total_pages,
+      `SELECT COUNT(*) FILTER (WHERE COALESCE(etat, 'active') = 'active')::int AS total_pages,
               COUNT(*) FILTER (WHERE health = 'orpheline')::int AS orphelines,
               COUNT(*) FILTER (WHERE health = 'reservoir')::int AS reservoirs,
               COUNT(*) FILTER (WHERE health = 'affamee')::int  AS affamees,
@@ -301,7 +304,7 @@ export async function getSiteOverview(pool, siteId) {
                   AND NOT (indexation_status ILIKE '%indexed%' AND indexation_status NOT ILIKE '%not indexed%')
               )::int AS non_indexees,
               MAX(last_crawl) AS last_crawl
-       FROM seo_pages WHERE site_id = $1`, [siteId]
+       FROM seo_pages WHERE site_id = $1 AND COALESCE(etat, 'active') = 'active'`, [siteId]
     ),
     pool.query('SELECT COUNT(*)::int AS total_links FROM seo_links WHERE site_id = $1', [siteId]),
     pool.query(
@@ -309,10 +312,35 @@ export async function getSiteOverview(pool, siteId) {
               COALESCE(SUM(gsc_impressions), 0)::int AS gsc_impressions_28j,
               MAX(gsc_synced_at) AS gsc_synced_at,
               COUNT(*) FILTER (WHERE gsc_position IS NOT NULL AND gsc_position BETWEEN 11 AND 20)::int AS quasi_victoires
+       FROM seo_pages WHERE site_id = $1 AND COALESCE(etat, 'active') = 'active'`, [siteId]
+    ),
+    pool.query(
+      `SELECT COUNT(*) FILTER (WHERE etat = 'supprimee')::int AS pages_supprimees,
+              COUNT(*) FILTER (WHERE etat = 'redirigee')::int AS pages_redirigees
        FROM seo_pages WHERE site_id = $1`, [siteId]
-    )
+    ),
+    liensVersPagesMortes(pool, siteId, 50)
   ]);
-  return { ...pages.rows[0], total_links: links.rows[0].total_links, ...gsc.rows[0] };
+  return {
+    ...pages.rows[0], total_links: links.rows[0].total_links, ...gsc.rows[0], ...mortes.rows[0],
+    liens_vers_pages_mortes: liensMorts.total,
+    ...(liensMorts.total ? { liens_vers_pages_mortes_detail: liensMorts.liens, note_pages_mortes: 'pages supprimées (404/410) ou redirigées : hors du calcul de santé et des compteurs ; les liens internes qui pointent encore vers elles ne comptent pas comme liens entrants : à corriger (pointer vers redirige_vers, ou retirer)' } : {})
+  };
+}
+
+// Liens internes de pages vivantes vers des pages supprimées ou redirigées (à corriger).
+export async function liensVersPagesMortes(pool, siteId, limite = 50) {
+  const { rows } = await pool.query(
+    `SELECT COALESCE(src.url_finale, l.from_url) AS depuis, l.anchor AS ancre, d.url AS vers, d.etat, d.http_status,
+            d.redirige_vers, COUNT(*) OVER ()::int AS total
+       FROM seo_links l
+       JOIN seo_pages d ON d.site_id = l.site_id AND d.url = l.to_url AND d.etat IN ('supprimee', 'redirigee')
+       LEFT JOIN seo_pages src ON src.site_id = l.site_id AND src.url = l.from_url
+      WHERE l.site_id = $1 AND COALESCE(src.etat, 'active') = 'active'
+      ORDER BY d.etat, l.to_url, l.from_url
+      LIMIT $2`, [siteId, limite]
+  );
+  return { total: rows.length ? rows[0].total : 0, liens: rows.map(({ total, ...r }) => ({ ...r, ancre: r.ancre || undefined, redirige_vers: r.redirige_vers || undefined })) };
 }
 
 // ---- get_audit : audit technique agrégé (sitemap + compteurs de problèmes on-page) ----
@@ -473,7 +501,7 @@ export async function getPageLinks(pool, siteId, url) {
 export async function listSites(pool) {
   const { rows } = await pool.query(
     `SELECT s.id AS site_id, s.domain,
-            (SELECT COUNT(*)::int FROM seo_pages p WHERE p.site_id = s.id) AS pages,
+            (SELECT COUNT(*)::int FROM seo_pages p WHERE p.site_id = s.id AND COALESCE(p.etat, 'active') = 'active') AS pages,
             (SELECT MAX(p.last_crawl) FROM seo_pages p WHERE p.site_id = s.id) AS last_crawl,
             (SELECT MAX(p.gsc_synced_at) FROM seo_pages p WHERE p.site_id = s.id) AS gsc_synced_at
      FROM seo_sites s ORDER BY s.id`
@@ -486,17 +514,19 @@ export async function listSites(pool) {
 export async function searchPages(pool, siteId, q, limit = 20) {
   const pattern = `%${(q || '').trim()}%`;
   const { rows } = await pool.query(
-    `SELECT url, title, type, category, health, inlinks_count,
+    `SELECT COALESCE(url_finale, url) AS url, title, type, category, COALESCE(etat, 'active') AS etat, redirige_vers, http_status,
+            health, inlinks_count,
             internal_pagerank::float AS internal_pagerank,
             gsc_impressions, gsc_clicks, gsc_position::float AS gsc_position
      FROM seo_pages
      WHERE site_id = $1
        AND (url ILIKE $2 OR title ILIKE $2 OR focus_keyword ILIKE $2 OR tags::text ILIKE $2)
-     ORDER BY gsc_impressions DESC NULLS LAST, internal_pagerank DESC NULLS LAST
+     ORDER BY (COALESCE(etat, 'active') = 'active') DESC, gsc_impressions DESC NULLS LAST, internal_pagerank DESC NULLS LAST
      LIMIT $3`,
     [siteId, pattern, Math.min(Math.max(parseInt(limit, 10) || 20, 1), 100)]
   );
-  return rows;
+  // Page vivante : état omis ; page supprimée ou redirigée : état (et cible), santé vide.
+  return rows.map(({ etat, redirige_vers: cible, http_status: st, ...r }) => (etat === 'active' ? r : { ...r, etat, http_status: st, redirige_vers: cible || undefined }));
 }
 
 // ---- Backlinks (module campagnes de netlinking, LECTURE SEULE) ----

@@ -25,6 +25,7 @@ const ACTIONS = {
   creer: C.creer, modifier: C.modifier, ajouter: C.ajouter, 'modifier-ligne': C.modifierLigne, regenerer: C.regenerer,
   reanalyser: C.reanalyser, reprendre: C.reprendre, 'test-ab': C.testAb, piloter: C.piloter, boite: C.boiteReception,
   'agences-bodacc': C.agencesBodacc,
+  'seo-recrawler-page': (db, b) => require('../services/seoRecrawl').recrawlerPage(db, b),
   'abonnements-lister': FI.listerAbonnements, 'abonnement-gerer': FI.gererAbonnement, 'contrat-maintenance-gerer': FI.gererContratMaintenance, 'trancher-site-agence': C.trancherSiteAgence, prestataires: C.prestataires, 'prestataire-prospects': C.prestataireProspects, 'prestataire-campagne': C.prestataireCampagne,
   marches: C.marches, 'marche-suivre': C.marcheSuivre,
   'reddit-annonces': C.annoncesReddit, 'reddit-marquer': C.marquerReddit, 'reddit-regles': C.reglesReddit,

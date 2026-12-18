@@ -79,7 +79,7 @@ function buildServer() {
 
   server.tool(
     'get_opportunities',
-    "Pages prioritaires (potentiel SEO sous-exploité) : fort intérêt Google mais maillage faible. Renvoie url, titre, score, impressions/clics/position, et suggestions de liens internes.",
+    "Pages prioritaires (potentiel SEO sous-exploité) : fort intérêt Google mais maillage faible (pages vivantes seulement). Renvoie url (adresse finale, telle que le site la sert), titre, score, impressions/clics/position, et suggestions de liens internes.",
     { site_id: z.number().int(), min_impressions: z.number().int().optional() },
     async ({ site_id, min_impressions }) => ok(await tools.getOpportunities(pool, site_id, min_impressions ?? 20))
   );
@@ -114,9 +114,15 @@ function buildServer() {
 
   server.tool(
     'get_site_overview',
-    "Vue d'ensemble du site : pages par santé (orphelines/affamées/réservoirs/saines), liens internes, non indexées, impressions/clics GSC 28j, quasi-victoires (positions 11-20), dates de dernier crawl et synchro.",
+    "Vue d'ensemble du site : pages vivantes par santé (orphelines/affamées/réservoirs/saines), liens internes, non indexées, impressions/clics GSC 28j, quasi-victoires (positions 11-20), dates de dernier crawl et synchro. Pages supprimées (404/410) et redirigées comptées à part (pages_supprimees, pages_redirigees), hors santé ; liens_vers_pages_mortes : liens internes qui pointent encore vers elles (depuis, ancre, vers, etat, redirige_vers), à corriger.",
     { site_id: z.number().int() },
     async ({ site_id }) => ok(await tools.getSiteOverview(pool, site_id))
+  );
+  server.tool(
+    'recrawler_page',
+    "Recrawle UNE page tout de suite, sans attendre le crawl de nuit : juste après un lien posé, un article remplacé ou une suppression. Le worker SEO relit son code HTTP final (supprimée 404/410, redirigée, avec sa cible), son contenu et ses liens sortants, puis recalcule le PageRank et la santé du site. Attend le résultat jusqu'à 60 s (attendre, 0 à 120) : etat, http_status, url (adresse finale), redirige_vers, sante, liens_entrants, liens_sortants. Sans résultat à temps : job_id, à relire avec recrawler_page { job_id }. Refusé si une autre tâche SEO tourne sur le site (le crawl de nuit par exemple). Page inconnue du crawl : ajoutée au crawl de nuit.",
+    { site_id: z.number().int().optional(), url: z.string().optional(), job_id: z.number().int().optional(), attendre: z.number().int().optional() },
+    async (a) => compactJson(await campagnes('seo-recrawler-page', a, 150 * 1000))
   );
 
   server.tool(
@@ -232,7 +238,7 @@ function buildServer() {
 
   server.tool(
     'search_pages',
-    "Recherche des pages du site par mot-clé/sujet (match sur URL, titre, focus keyword et tags) : renvoie url, titre, type, catégorie, santé, liens entrants, jus interne et métriques GSC (impressions/clics/position). À utiliser pour trouver le contenu existant sur un sujet SANS deviner les slugs.",
+    "Recherche des pages du site par mot-clé/sujet (match sur URL, titre, focus keyword et tags) : renvoie url (adresse finale, barre comprise), titre, type, catégorie, santé, liens entrants, jus interne et métriques GSC (impressions/clics/position). À utiliser pour trouver le contenu existant sur un sujet SANS deviner les slugs. Une page supprimée ou redirigée apparaît en fin de liste avec etat (supprimee | redirigee), http_status et redirige_vers, sans santé.",
     { site_id: z.number().int(), q: z.string(), limit: z.number().int().optional() },
     async ({ site_id, q, limit }) => ok(await tools.searchPages(pool, site_id, q, limit ?? 20))
   );
