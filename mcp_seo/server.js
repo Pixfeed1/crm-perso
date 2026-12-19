@@ -308,8 +308,8 @@ function buildServer() {
 
   server.tool(
     'update_link_target',
-    "ÉCRITURE limitée. Renseigne sur une cible : la porte d'entrée (porte_type email/formulaire/compte/reseau/commentaire/aucune, porte_url, porte_note = contrainte à connaître : champ obligatoire, reCAPTCHA, limite…), le marquage concurrent (concurrent true/false + concurrent_motif) et les notes. Ne change ni le statut ni les envois.",
-    { campaign_id: z.number().int(), domain: z.string(), porte_type: z.string().optional(), porte_url: z.string().optional(), porte_note: z.string().optional(), concurrent: z.boolean().optional(), concurrent_motif: z.string().optional(), notes: z.string().optional() },
+    "ÉCRITURE limitée. Renseigne sur une cible : la porte d'entrée (porte_type email/formulaire/compte/reseau/commentaire/aucune, porte_url, porte_note = contrainte à connaître : champ obligatoire, reCAPTCHA, limite…), le marquage concurrent (concurrent true/false + concurrent_motif) et les notes. Statut : une seule transition permise, la réouverture d'une cible écartée à tort (statut « ecarte » -> « nouveau », avec raison obligatoire, ex. détection de langue erronée) ; la raison d'écart est vidée, la réouverture datée (reactive_le, reactive_raison) et la vérification automatique ne la réécarte plus. Toute autre transition est refusée sans rien modifier (un « contacte », un refus ou un lien obtenu ne sont jamais écrasés). Ne touche pas aux envois : une cible rouverte se contacte ensuite normalement.",
+    { campaign_id: z.number().int(), domain: z.string(), porte_type: z.string().optional(), porte_url: z.string().optional(), porte_note: z.string().optional(), concurrent: z.boolean().optional(), concurrent_motif: z.string().optional(), notes: z.string().optional(), statut: z.string().optional(), raison: z.string().optional() },
     async ({ campaign_id, domain, ...fields }) => ok(await tools.updateLinkTarget(pool, campaign_id, domain, fields))
   );
 

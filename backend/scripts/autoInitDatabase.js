@@ -137,6 +137,10 @@ const DATABASE_SCHEMA = {
       score_criteres: 'SMALLINT',       // nb de critères réellement mesurés (sur 3) : < 3 = score partiel
       statut: "VARCHAR(20) DEFAULT 'nouveau'", // nouveau | a_contacter | contacte | lien_obtenu | refus | ecarte
       raison_ecarte: 'TEXT',
+      // Réouverture d'une cible écartée à tort (ecarte -> nouveau) : date et raison. Une cible rouverte n'est
+      // plus réécartée automatiquement par la vérification live (décision humaine).
+      reactive_le: 'TIMESTAMP',
+      reactive_raison: 'TEXT',
       notes: 'TEXT',
       last_checked_at: 'TIMESTAMP',
       // Plateforme détectée (forumactif, invision, fluxbb, shaarli, wordpress, phpbb…) et
@@ -2499,6 +2503,28 @@ async function ensureOutreachTables(client) {
       END $$ LANGUAGE plpgsql;`);
     await client.query('DROP TRIGGER IF EXISTS seo_link_targets_dofollow_garde ON seo_link_targets;');
     await client.query('CREATE TRIGGER seo_link_targets_dofollow_garde BEFORE INSERT OR UPDATE ON seo_link_targets FOR EACH ROW EXECUTE FUNCTION seo_link_targets_dofollow_garde();');
+    // Réouverture d'une cible écartée à tort : seule transition de statut permise au connecteur MCP
+    // (ecarte -> nouveau, raison d'écart vidée, réouverture datée). Toute autre écriture du statut, de la raison
+    // d'écart ou de la réouverture par le connecteur est refusée par la base, même en cas de bug de l'outil.
+    // Pour le CRM (interface), la réouverture est datée de la même façon ; ses autres transitions sont inchangées.
+    await client.query('ALTER TABLE seo_link_targets ADD COLUMN IF NOT EXISTS reactive_le TIMESTAMP;');
+    await client.query('ALTER TABLE seo_link_targets ADD COLUMN IF NOT EXISTS reactive_raison TEXT;');
+    await client.query(`CREATE OR REPLACE FUNCTION seo_link_targets_statut_garde() RETURNS trigger AS $$
+      BEGIN
+        IF OLD.statut = 'ecarte' AND NEW.statut = 'nouveau' THEN
+          NEW.raison_ecarte := NULL;
+          NEW.reactive_le := NOW();
+        ELSIF current_user = 'mcp_seo_ro' AND (NEW.statut IS DISTINCT FROM OLD.statut
+              OR NEW.raison_ecarte IS DISTINCT FROM OLD.raison_ecarte
+              OR NEW.reactive_le IS DISTINCT FROM OLD.reactive_le
+              OR NEW.reactive_raison IS DISTINCT FROM OLD.reactive_raison) THEN
+          RAISE EXCEPTION 'connecteur MCP : seule la réouverture ecarte -> nouveau est permise (cible %, statut %)', OLD.domain, OLD.statut
+            USING ERRCODE = '42501';
+        END IF;
+        RETURN NEW;
+      END $$ LANGUAGE plpgsql;`);
+    await client.query('DROP TRIGGER IF EXISTS seo_link_targets_statut_garde ON seo_link_targets;');
+    await client.query('CREATE TRIGGER seo_link_targets_statut_garde BEFORE UPDATE ON seo_link_targets FOR EACH ROW EXECUTE FUNCTION seo_link_targets_statut_garde();');
     // Historique : dofollow posé à TRUE sans aucune lecture du rel (ajout de cibles avant le correctif).
     const r = await client.query('UPDATE seo_link_targets SET dofollow = NULL WHERE dofollow IS TRUE AND rel_verifie_le IS NULL');
     if (r.rowCount) console.log(`[netlinking] dofollow remis à inconnu sur ${r.rowCount} cible(s) jamais vérifiée(s)`);
@@ -3183,12 +3209,13 @@ const MCP_READONLY_TABLES = [
 ];
 
 // Seules ECRITURES accordees au connecteur MCP : capitaliser le travail de verification
-// fait par Claude en session (rel par emplacement, porte d'entree, concurrent, notes).
-// Rien d'autre : ni statut d'envoi, ni suppression, ni les autres tables.
+// fait par Claude en session (rel par emplacement, porte d'entree, concurrent, notes), et rouvrir une cible
+// ecartee a tort (statut ecarte -> nouveau UNIQUEMENT : garde-fou en base, trigger seo_link_targets_statut_garde).
+// Rien d'autre : ni autre statut, ni envoi, ni suppression, ni les autres tables.
 const MCP_WRITE_GRANTS = [
   'GRANT INSERT, UPDATE ON seo_link_target_spots TO mcp_seo_ro',
   'GRANT USAGE, SELECT ON SEQUENCE seo_link_target_spots_id_seq TO mcp_seo_ro',
-  'GRANT UPDATE (dofollow, rel_verifie_le, porte_type, porte_url, porte_note, concurrent, concurrent_motif, notes) ON seo_link_targets TO mcp_seo_ro',
+  'GRANT UPDATE (dofollow, rel_verifie_le, porte_type, porte_url, porte_note, concurrent, concurrent_motif, notes, statut, raison_ecarte, reactive_le, reactive_raison) ON seo_link_targets TO mcp_seo_ro',
 ];
 
 async function grantMcpReadOnly(client) {

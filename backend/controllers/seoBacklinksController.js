@@ -281,15 +281,16 @@ function runVerify(db, nicheId, domains) {
           const lang = (rows[i][li] || '').trim();
           // Auto-écartement : agence (concurrent) OU langue détectée non-FR (les campagnes
           // backlinks sont francophones par définition). Règle d'or conservée : langue
-          // inconnue ('') -> on GARDE. On ne touche qu'aux cibles encore 'nouveau'.
+          // inconnue ('') -> on GARDE. On ne touche qu'aux cibles encore 'nouveau', jamais à une cible
+          // rouverte à la main (reactive_le) : la détection l'avait écartée à tort.
           const ecarteRaison = siteType === 'agence' ? 'agence (concurrent)'
             : (lang && lang !== 'fr') ? `hors FR (${lang})` : null;
           await db.pool.query(
             `UPDATE seo_link_targets SET
                lang = NULLIF($2, ''), alive = $3, contact_email = COALESCE(NULLIF($4, ''), contact_email),
                title = COALESCE(NULLIF($5, ''), title), last_checked_at = NOW(),
-               statut = CASE WHEN $6::text IS NOT NULL AND statut = 'nouveau' THEN 'ecarte' ELSE statut END,
-               raison_ecarte = COALESCE($6, raison_ecarte),
+               statut = CASE WHEN $6::text IS NOT NULL AND statut = 'nouveau' AND reactive_le IS NULL THEN 'ecarte' ELSE statut END,
+               raison_ecarte = CASE WHEN reactive_le IS NULL THEN COALESCE($6, raison_ecarte) ELSE raison_ecarte END,
                concurrent = CASE WHEN $8 THEN TRUE ELSE concurrent END,
                concurrent_motif = CASE WHEN $8 THEN COALESCE(concurrent_motif, 'agence détectée à la vérification live') ELSE concurrent_motif END,
                porte_type = CASE WHEN porte_type IS NULL AND NULLIF($4, '') IS NOT NULL THEN 'email' ELSE porte_type END
@@ -525,7 +526,8 @@ const ctrl = {
 
   // PATCH /api/seo/backlinks/targets/:id
   // { statut?, notes?, contact_email?, raison_ecarte?, porte_type?, porte_url?, porte_note?,
-  //   concurrent?, concurrent_motif? } — les champs absents ne sont pas touchés.
+  //   concurrent?, concurrent_motif?, raison_reactivation? } — les champs absents ne sont pas touchés.
+  // ecarte -> nouveau = réouverture : raison d'écart vidée et réouverture datée (trigger), raison gardée.
   updateTarget: async (req, res) => {
     const db = req.app.locals.db;
     const allowed = ['nouveau', 'a_contacter', 'contacte', 'lien_obtenu', 'refus', 'ecarte'];
@@ -537,7 +539,12 @@ const ctrl = {
     }
     const sets = []; const params = [];
     const set = (col, val) => { params.push(val); sets.push(`${col} = $${params.length}`); };
-    if (b.statut) set('statut', b.statut);
+    if (b.statut) {
+      set('statut', b.statut);
+      // Dans un UPDATE, « statut » à droite est l'ANCIEN statut : la raison n'est posée que sur une réouverture.
+      params.push(String(b.raison_reactivation || '').trim() || "rouverte depuis l'interface");
+      sets.push(`reactive_raison = CASE WHEN statut = 'ecarte' AND $${params.length - 1}::varchar = 'nouveau' THEN $${params.length}::text ELSE reactive_raison END`);
+    }
     if (b.notes !== undefined) set('notes', b.notes || null);
     if (b.contact_email !== undefined) set('contact_email', b.contact_email || null);
     if (b.raison_ecarte !== undefined) set('raison_ecarte', b.raison_ecarte || null);

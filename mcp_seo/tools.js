@@ -602,7 +602,7 @@ export async function listLinkPlatformRules(pool) {
 async function findTarget(pool, nicheId, domain) {
   const d = String(domain || '').toLowerCase().trim().replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0];
   const { rows } = await pool.query(
-    'SELECT id, domain FROM seo_link_targets WHERE niche_id = $1 AND (domain = $2 OR domain = $3) LIMIT 1',
+    'SELECT id, domain, statut, raison_ecarte FROM seo_link_targets WHERE niche_id = $1 AND (domain = $2 OR domain = $3) LIMIT 1',
     [nicheId, d, `www.${d}`]);
   if (rows.length === 0) throw new Error(`Cible « ${d} » introuvable dans la campagne ${nicheId}`);
   return rows[0];
@@ -651,12 +651,31 @@ export async function recordLinkRel(pool, nicheId, domain, emplacement, rel, url
   return { domain: t.domain, emplacement: rows[0], dofollow_cible: d.rows[0].dofollow };
 }
 
-// update_link_target : ECRITURE limitee (porte d'entree, concurrent, notes). Rien d'autre.
+// update_link_target : ECRITURE limitee (porte d'entree, concurrent, notes) et réouverture d'une cible écartée à
+// tort : statut 'nouveau' sur une cible 'ecarte', avec une raison. Toute autre transition est refusée (rien n'est
+// modifié) : un « contacte », un refus ou un lien obtenu ne sont jamais écrasés. Garde-fou identique en base.
 export async function updateLinkTarget(pool, nicheId, domain, fields = {}) {
   const t = await findTarget(pool, nicheId, domain);
   const portes = ['email', 'formulaire', 'compte', 'reseau', 'commentaire', 'aucune'];
   const sets = []; const params = [];
   const set = (col, val) => { params.push(val); sets.push(`${col} = $${params.length}`); };
+  let reouverture = false;
+  if (fields.statut !== undefined && fields.statut !== null) {
+    const voulu = String(fields.statut).trim();
+    if (voulu !== 'nouveau') {
+      throw new Error(`Transition refusée : ${t.domain} « ${t.statut} » -> « ${voulu} ». Seule la réouverture d'une cible écartée est permise (statut « ecarte » -> « nouveau ») ; les autres statuts suivent les envois et réponses. Rien n'a été modifié.`);
+    }
+    if (t.statut !== 'ecarte') {
+      throw new Error(`Transition refusée : ${t.domain} est au statut « ${t.statut} », pas « ecarte ». Seule une cible écartée peut être rouverte (« ecarte » -> « nouveau ») ; rien n'a été modifié.`);
+    }
+    const raison = String(fields.raison ?? '').trim();
+    if (!raison) throw new Error(`raison requise pour rouvrir ${t.domain} (ex. « détection de langue erronée : site en français »). Rien n'a été modifié.`);
+    set('statut', 'nouveau');
+    set('raison_ecarte', null);
+    set('reactive_raison', raison);
+    sets.push('reactive_le = NOW()');
+    reouverture = true;
+  }
   if (fields.porte_type !== undefined) {
     if (fields.porte_type && !portes.includes(fields.porte_type)) throw new Error(`porte_type invalide : ${portes.join(', ')}`);
     set('porte_type', fields.porte_type || null);
@@ -670,10 +689,17 @@ export async function updateLinkTarget(pool, nicheId, domain, fields = {}) {
   if (fields.notes !== undefined) set('notes', fields.notes || null);
   if (sets.length === 0) throw new Error('Aucun champ à modifier');
   params.push(t.id);
+  // Réouverture : conditionnée au statut lu (une cible passée entre-temps à un autre statut n'est pas touchée).
   const { rows } = await pool.query(
-    `UPDATE seo_link_targets SET ${sets.join(', ')} WHERE id = $${params.length}
-     RETURNING domain, porte_type, porte_url, porte_note, concurrent, concurrent_motif, notes`, params);
-  return rows[0];
+    `UPDATE seo_link_targets SET ${sets.join(', ')} WHERE id = $${params.length}${reouverture ? " AND statut = 'ecarte'" : ''}
+     RETURNING domain, statut, raison_ecarte, reactive_le, reactive_raison, porte_type, porte_url, porte_note, concurrent, concurrent_motif, notes`, params);
+  if (!rows.length) throw new Error(`Transition refusée : le statut de ${t.domain} a changé entre-temps ; rien n'a été modifié.`);
+  const r = rows[0];
+  if (!reouverture) {
+    const { statut, raison_ecarte: _re, reactive_le: _rl, reactive_raison: _rr, ...reste } = r;
+    return reste;
+  }
+  return { ...r, reouverte: true, raison_ecarte_precedente: t.raison_ecarte };
 }
 
 // get_link_outreach_status : emails de demande de lien envoyés + tracking + relances dues.

@@ -50,8 +50,9 @@ TO mcp_seo_ro;
 -- automatiquement par le backend, listées ici pour mémoire :
 --   GRANT INSERT, UPDATE ON seo_link_target_spots TO mcp_seo_ro;
 --   GRANT USAGE, SELECT ON SEQUENCE seo_link_target_spots_id_seq TO mcp_seo_ro;
---   GRANT UPDATE (dofollow, rel_verifie_le, porte_type, porte_url, porte_note, concurrent, concurrent_motif, notes)
---     ON seo_link_targets TO mcp_seo_ro;
+--   GRANT UPDATE (dofollow, rel_verifie_le, porte_type, porte_url, porte_note, concurrent, concurrent_motif, notes,
+--                 statut, raison_ecarte, reactive_le, reactive_raison) ON seo_link_targets TO mcp_seo_ro;
+--   (statut : réouverture ecarte -> nouveau seulement, imposée en base par le trigger seo_link_targets_statut_garde)
 --
 -- Indexation Google (URL Inspection). Ces tables sont créées par autoInitDatabase :
 -- sur une installation DÉJÀ en service, le GRANT ci-dessus a déjà été joué sans elles.
