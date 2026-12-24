@@ -30,7 +30,7 @@ import { checkUrls, MAX_URLS } from './checks.js';
 import { getSiteResources } from './ressources.js';
 import { getCharte, versionCharte } from './charte.js';
 import { campagnes } from './campagnes.js';
-import { demanderDepot, prepareDraft, repointerLiens, poserEtiquettes, modifierMedia, poserLien, modifierSeo, provenanceGa4, envoyerMailOutreach, annulerOutreach, verifierDejaContacte, listerOutreach, marquerReponse, ajouterCibles, creerNiche, modifierCharte } from './brouillon.js';
+import { demanderDepot, prepareDraft, repointerLiens, poserEtiquettes, modifierMedia, poserLien, modifierSeo, provenanceGa4, envoyerMailOutreach, annulerOutreach, verifierDejaContacte, listerOutreach, marquerReponse, listerReponses, lireMessage, ajouterCibles, creerNiche, modifierCharte } from './brouillon.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -693,6 +693,18 @@ function buildServer() {
     "ÉCRITURE (CRM seulement). Réponse reçue d'une cible : nature positif, negatif, payant, refus, ou abandon (pas de réponse, on arrête). Le dernier mail du fil passe « repondu » (ou « abandonne »), les relances s'arrêtent ; refus ou négatif : cible « refus ».",
     { target_id: z.number().int(), nature: z.enum(['positif', 'negatif', 'payant', 'refus', 'abandon']), date: z.string().optional() },
     async (a) => compactJson(await marquerReponse(a))
+  );
+  server.tool(
+    'lister_reponses',
+    "Lecture seule (boîte et CRM). Messages reçus dans la boîte de réception du site (jurojin.net : contact@jurojin.net, site 2 ; pixfeed.net : site 15) depuis une date (depuis, ISO 8601 ; 7 jours par défaut), du plus récent au plus ancien, rapprochés des mails de netlinking envoyés : d'abord In-Reply-To et References comparés au message_id de l'envoi, à défaut l'adresse de l'expéditeur, puis le domaine de la cible. Seuls les messages rapprochés sont rendus. Pour chacun : message_uid (pour lire_message), type (reponse, reponse_automatique, rejet = avis de non-remise définitif, rejet_temporaire), indice (refus probable), mail_id (mail d'origine), target_id, domaine, campagne, expediteur, date, objet, extrait (500 caractères au plus, sans la citation), rapprochement (in-reply-to, references, rapport de non-remise, adresse, domaine), enregistre (ce que le CRM en a déjà fait). limit : 20 par défaut, 50 au plus ; 300 messages examinés au plus par appel : suite.curseur à repasser (mêmes site_id et depuis) pour les plus anciens. Le marquage (mail « repondu » sans nature, relances arrêtées ; rejet : cible injoignable, jamais « repondu ») est fait par le relevé automatique du CRM toutes les 15 min, pas par cet outil ; la nature se qualifie ensuite avec marquer_reponse. Rien n'est supprimé, déplacé, marqué lu ni envoyé.",
+    { site_id: z.number().int(), depuis: z.string().optional(), limit: z.number().int().min(1).max(50).optional(), curseur: z.string().optional() },
+    async (a) => compactJson(await listerReponses(a))
+  );
+  server.tool(
+    'lire_message',
+    "Lecture seule. Corps complet d'un message de la boîte de réception d'un site, en texte brut de préférence (HTML converti en texte sinon) : de, a, date, objet, message_id, in_reply_to, texte (60 000 caractères au plus), pièces jointes (nom, type, taille ; contenu non rendu). message_uid : tel que donné par lister_reponses. Le message n'est pas marqué lu ; rien n'est supprimé, déplacé ni envoyé.",
+    { message_uid: z.string() },
+    async (a) => compactJson(await lireMessage(a))
   );
   server.tool(
     'ajouter_cibles',

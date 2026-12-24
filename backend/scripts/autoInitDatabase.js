@@ -141,6 +141,9 @@ const DATABASE_SCHEMA = {
       // plus réécartée automatiquement par la vérification live (décision humaine).
       reactive_le: 'TIMESTAMP',
       reactive_raison: 'TEXT',
+      // Avis de non-remise définitif (5.x.x) lu dans la boîte du site : cible injoignable à cette adresse.
+      injoignable_le: 'TIMESTAMP',
+      injoignable_motif: 'TEXT',
       notes: 'TEXT',
       last_checked_at: 'TIMESTAMP',
       // Plateforme détectée (forumactif, invision, fluxbb, shaarli, wordpress, phpbb…) et
@@ -2577,6 +2580,43 @@ async function ensureOutreachTables(client) {
     CREATE TABLE IF NOT EXISTS outreach_etat (
       site INTEGER PRIMARY KEY,
       prochain_envoi_le TIMESTAMPTZ
+    );
+  `);
+  // Boîtes de réception des sites (services/outreachBoite.js, lecture seule) : rejets définitifs, messages
+  // rapprochés d'un envoi (une ligne par message traité : jamais traité deux fois), position du dernier relevé.
+  await client.query('ALTER TABLE outreach_mails ADD COLUMN IF NOT EXISTS rejet_le TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS rejet_motif TEXT;');
+  await client.query('ALTER TABLE IF EXISTS seo_link_targets ADD COLUMN IF NOT EXISTS injoignable_le TIMESTAMP, ADD COLUMN IF NOT EXISTS injoignable_motif TEXT;');
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS outreach_boite_messages (
+      id SERIAL PRIMARY KEY,
+      site INTEGER NOT NULL,
+      dossier TEXT NOT NULL,
+      uid_validity TEXT NOT NULL,
+      uid BIGINT NOT NULL,
+      message_id TEXT,
+      recu_le TIMESTAMPTZ,
+      expediteur TEXT,
+      objet TEXT,
+      extrait TEXT,
+      type VARCHAR(20),
+      raison TEXT,
+      mail_id INTEGER,
+      target_id INTEGER,
+      rapprochement VARCHAR(30),
+      effet TEXT,
+      traite_le TIMESTAMPTZ DEFAULT NOW(),
+      UNIQUE (site, dossier, uid_validity, uid)
+    );
+  `);
+  await client.query('CREATE INDEX IF NOT EXISTS idx_outreach_boite_messages_mail ON outreach_boite_messages (mail_id);');
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS outreach_boite_etat (
+      site INTEGER NOT NULL,
+      dossier TEXT NOT NULL,
+      uid_validity TEXT,
+      dernier_uid BIGINT,
+      releve_le TIMESTAMPTZ,
+      PRIMARY KEY (site, dossier)
     );
   `);
 }

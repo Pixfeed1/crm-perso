@@ -91,6 +91,9 @@ export const annulerOutreach = (a) => outreach('annuler', a);
 export const verifierDejaContacte = (a) => outreach('verifier', a);
 export const listerOutreach = (a) => outreach('mails', a);
 export const marquerReponse = (a) => outreach('reponse', a);
+// Boîtes de réception des sites : LECTURE SEULE (rien supprimé, déplacé, marqué lu ni envoyé).
+export const listerReponses = (a) => outreach('reponses', a);
+export const lireMessage = (a) => outreach('message', a);
 export const ajouterCibles = (a) => outreach('cibles', a);
 export const creerNiche = (a) => outreach('niches', a);
 

@@ -12,11 +12,15 @@
 //   POST /cibles { site, niche_id | niche_nom, creer_si_absente?, cibles: [...], simulation? }   ajout de cibles
 //   POST /niches { site_id, nom, page_cible?, hubs?, simulation? }   création d'une niche rattachée au site
 //   GET /config                                        sites qui ont un expéditeur réglé
+//   GET|POST /reponses { site_id, depuis?, limit?, curseur? }   boîte de réception du site, LECTURE SEULE :
+//              messages rapprochés des envois (services/outreachBoite.js), paginés
+//   GET|POST /message { message_uid }                  corps complet d'un message, LECTURE SEULE
 const express = require('express');
 const crypto = require('crypto');
 const authMiddleware = require('../middleware/authMiddleware');
 const S = require('../services/outreachService');
 const { sitesConfigures } = require('../services/outreachSite');
+const B = require('../services/outreachBoite');
 
 const router = express.Router();
 function secretOk(req) {
@@ -36,13 +40,15 @@ const ok = (fn) => async (req, res) => {
 };
 const vrai = (v) => v === true || v === 'true' || v === '1';
 
-router.get('/config', ok(async () => ({ sites: sitesConfigures() })));
+router.get('/config', ok(async () => ({ sites: sitesConfigures(), boites: B.sitesConfigures() })));
 router.post('/send', ok((db, b) => S.envoyerMail(db, b)));
 router.post('/annuler', ok((db, b) => S.annulerProgramme(db, { id: b.id })));
 for (const m of ['get', 'post']) {
   router[m]('/verifier', ok((db, b) => S.dejaContacte(db, { domaine: b.domaine, adresse: b.adresse })));
   router[m]('/mails', ok((db, b) => S.lister(db, { site: b.site, campagne: b.campagne, statut: b.statut, relances_dues: vrai(b.relances_dues), target_id: b.target_id })));
   router[m]('/sans-reponse', ok(async (db, b) => ({ cibles: await S.sansReponse(db, { site: b.site }) })));
+  router[m]('/reponses', ok((db, b) => B.listerReponses(db, { site_id: b.site_id || b.site, depuis: b.depuis, limit: b.limit, curseur: b.curseur })));
+  router[m]('/message', ok((db, b) => B.lireMessage(db, { message_uid: b.message_uid })));
 }
 router.post('/reponse', ok((db, b) => S.marquerReponse(db, { target_id: b.target_id, date: b.date, nature: b.nature })));
 router.post('/cibles', ok((db, b) => S.ajouterCibles(db, { site: b.site || b.site_id, niche_id: b.niche_id, niche_nom: b.niche_nom, creer_si_absente: vrai(b.creer_si_absente), cibles: b.cibles, simulation: b.simulation !== false })));

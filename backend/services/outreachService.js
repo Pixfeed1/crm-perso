@@ -190,7 +190,10 @@ async function controler(db, b = {}, { maintenant = new Date(), exclure = null }
 
   // Oppositions.
   if (await optout.isOptedOut(db, destinataire)) throw err(409, `${destinataire} est en opposition (désinscription ou refus de prospection) : pas d'envoi`);
-  ok('adresse et domaine sans opposition');
+  // Avis de non-remise définitif lu dans la boîte du site (services/outreachBoite.js) : adresse morte.
+  const rejet = (await db.pool.query('SELECT id, rejet_le, rejet_motif FROM outreach_mails WHERE lower(destinataire) = $1 AND rejet_le IS NOT NULL ORDER BY rejet_le DESC LIMIT 1', [destinataire.toLowerCase()])).rows[0];
+  if (rejet) throw err(409, `${destinataire} est injoignable : ${rejet.rejet_motif} (le ${heure(rejet.rejet_le)}). Pas d'envoi ni de relance à cette adresse : en trouver une autre.`);
+  ok('adresse et domaine sans opposition, adresse jamais rejetée');
 
   // Déjà contacté (un mail programmé compte) ? Passage outre seulement pour une relance encadrée.
   const deja = await dejaContacte(db, { domaine, adresse: destinataire, exclure });
@@ -423,7 +426,9 @@ async function marquerReponse(db, { target_id: targetId, date = null, nature }) 
   const quand = date ? new Date(date) : new Date();
   if (isNaN(quand.getTime())) throw err(400, 'date invalide');
   const statut = nature === 'abandon' ? 'abandonne' : 'repondu';
-  await db.pool.query('UPDATE outreach_mails SET statut = $2, reponse_le = $3, reponse_nature = $4, relance_prevue_le = NULL WHERE id = $1', [fil[0].id, statut, nature === 'abandon' ? null : quand, nature === 'abandon' ? null : nature]);
+  // Réponse déjà enregistrée par la lecture de la boîte (nature vide) et pas de date donnée : sa date est gardée.
+  const dateReponse = nature === 'abandon' ? null : (!date && fil[0].statut === 'repondu' && fil[0].reponse_le ? fil[0].reponse_le : quand);
+  await db.pool.query('UPDATE outreach_mails SET statut = $2, reponse_le = $3, reponse_nature = $4, relance_prevue_le = NULL WHERE id = $1', [fil[0].id, statut, dateReponse, nature === 'abandon' ? null : nature]);
   await db.pool.query("UPDATE outreach_mails SET relance_prevue_le = NULL WHERE target_id = $1", [targetId]);
   // Une réponse (ou un abandon) annule les envois encore programmés pour cette cible.
   const annules = (await db.pool.query("UPDATE outreach_mails SET statut = 'annule', annule_le = NOW(), erreur = $2 WHERE target_id = $1 AND statut = 'programme' RETURNING id", [targetId, `annulé : ${nature === 'abandon' ? 'abandon' : 'réponse'} notée`])).rows.map((r) => r.id);
